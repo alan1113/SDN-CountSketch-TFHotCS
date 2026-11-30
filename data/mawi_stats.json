@@ -1,0 +1,27 @@
+{
+  "source": "http://mawi.nezu.wide.ad.jp/mawi/samplepoint-F/2025/202501011400.pcap.gz",
+  "link_type": 1,
+  "total_raw_packets": 5013659,
+  "5tuple": {
+    "total_packets": 5000000,
+    "distinct_flows": 1995493,
+    "top1_count": 275662,
+    "top10_share": 0.1728884,
+    "top64_share": 0.3250642,
+    "f2_total": 146498327038.0,
+    "f2_residual_k64": 1773711269.0,
+    "zipf_z_ols_top5000": 1.3434753277977853,
+    "zipf_z_ols_top500": 1.149282969946199
+  },
+  "src_ip": {
+    "total_packets": 5000000,
+    "distinct_flows": 285688,
+    "top1_count": 902762,
+    "top10_share": 0.394814,
+    "top64_share": 0.574736,
+    "f2_total": 1013721579766.0,
+    "f2_residual_k64": 3017943716.0,
+    "zipf_z_ols_top5000": 1.1745243739757276,
+    "zipf_z_ols_top500": 1.1195773929984725
+  }
+}

@@ -1,0 +1,290 @@
+#include "count_sketch.hpp"
+#include "exact_counter.hpp"
+#include "filtered_hot_cache_cs.hpp"
+#include "hash.hpp"
+#include "hot_cache_cs.hpp"
+#include "random_sampling.hpp"
+#include "tfhot_cs.hpp"
+
+#include <cassert>
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+#include <vector>
+
+using namespace sketch;
+
+void test_hash_unbiased_and_uniform() {
+    PairwiseHash h(1234567ULL);
+    const uint32_t b = 16;
+    std::vector<int> counts(b, 0);
+    int sign_sum = 0;
+    const int N = 20000;
+    for (uint64_t k = 1; k <= N; ++k) {
+        uint64_t key = k * 0x9e3779b97f4a7c15ULL; // exercises values >= 2^61 - 1
+        uint32_t bucket = h.bucket(key, b);
+        assert(bucket < b);
+        counts[bucket]++;
+        sign_sum += h.sign(key);
+    }
+    double expected = static_cast<double>(N) / b;
+    for (uint32_t i = 0; i < b; ++i) {
+        assert(std::abs(counts[i] - expected) < 4.0 * std::sqrt(expected));
+    }
+    assert(std::abs(sign_sum) < 4.0 * std::sqrt(static_cast<double>(N)));
+    std::cout << "[PASS] test_hash_unbiased_and_uniform\n";
+}
+
+void test_count_sketch_exact_no_collision() {
+    // Large b so collisions are negligible/zero on small distinct set
+    CountSketch cs(5, 10007, 10, 42);
+    std::vector<std::pair<uint64_t, int>> items = {
+        {101, 500}, {202, 300}, {303, 150}, {404, 75}, {505, 10}
+    };
+    for (const auto& [k, cnt] : items) {
+        for (int i = 0; i < cnt; ++i) {
+            cs.update(k);
+        }
+    }
+    for (const auto& [k, cnt] : items) {
+        assert(cs.estimate(k) == cnt);
+    }
+    auto top3 = cs.top_k(3);
+    assert(top3.size() == 3);
+    assert(top3[0].key == 101 && top3[1].key == 202 && top3[2].key == 303);
+    std::cout << "[PASS] test_count_sketch_exact_no_collision\n";
+}
+
+void test_hot_cache_writeback_conservation() {
+    // 2 cache entries (64 bytes), huge backend sketch so zero collisions
+    // 32 bytes/entry * 2 + 5 * 10007 * 4 = 64 + 200140 = 200204
+    const size_t total_mem = 64 + 5 * 10007 * 4;
+    const double ratio = 65.0 / static_cast<double>(total_mem);
+    HotCacheCountSketch hcs(5, total_mem, ratio, 10, 99, true);
+    assert(hcs.cache_cap() == 2);
+
+    // Sequence forces evictions AND re-insertions of key 1
+    std::vector<uint64_t> stream;
+    for (int i = 0; i < 50; ++i) stream.push_back(1);
+    for (int i = 0; i < 30; ++i) stream.push_back(2);
+    for (int i = 0; i < 20; ++i) stream.push_back(3); // evicts 1 -> write-back 50
+    for (int i = 0; i < 25; ++i) stream.push_back(1); // evicts 2 -> write-back 30, 1 re-enters with 25
+    for (int i = 0; i < 15; ++i) stream.push_back(4); // evicts 3 -> write-back 20
+
+    ExactCounter exact;
+    for (uint64_t k : stream) {
+        exact.add(k, 1);
+        hcs.update(k);
+    }
+
+    assert(hcs.estimate(1) == 75);
+    assert(hcs.estimate(2) == 30);
+    assert(hcs.estimate(3) == 20);
+    assert(hcs.estimate(4) == 15);
+    auto top2 = hcs.top_k(2);
+    assert(top2.size() == 2);
+    assert(top2[0].key == 1 && top2[1].key == 2);
+    std::cout << "[PASS] test_hot_cache_writeback_conservation\n";
+}
+
+void test_strict_memory_equality() {
+    const uint32_t t = 5;
+    for (size_t mem : {8192ULL, 16384ULL, 32768ULL, 65536ULL, 131072ULL}) {
+        uint32_t b_cs = static_cast<uint32_t>(mem / (t * sizeof(int32_t)));
+        CountSketch cs(t, b_cs, 64, 1);
+        for (double alpha : {0.05, 0.10, 0.15, 0.20, 0.30}) {
+            HotCacheCountSketch hcs(t, mem, alpha, 64, 1, true);
+            long diff = std::abs(static_cast<long>(cs.table_memory_bytes()) -
+                                 static_cast<long>(hcs.memory_bytes()));
+            assert(diff <= static_cast<long>(t * sizeof(int32_t)));
+            assert(hcs.memory_bytes() <= mem);
+        }
+    }
+    std::cout << "[PASS] test_strict_memory_equality\n";
+}
+
+void test_turnstile_subtraction() {
+    const uint32_t t = 5;
+    const uint32_t b = 10007;
+    CountSketch s1(t, b, 10, 777);
+    CountSketch s2(t, b, 10, 777);
+
+    for (int i = 0; i < 100; ++i) s1.add_only(10, 1);
+    for (int i = 0; i < 250; ++i) s2.add_only(10, 1);
+
+    for (int i = 0; i < 300; ++i) s1.add_only(20, 1);
+    for (int i = 0; i < 120; ++i) s2.add_only(20, 1);
+
+    s2.subtract(s1);
+    assert(s2.estimate(10) == 150);
+    assert(s2.estimate(20) == -180);
+    std::cout << "[PASS] test_turnstile_subtraction\n";
+}
+
+void test_filtered_hot_cache_conservation() {
+    const size_t total_mem = 64 + 5 * 10007 * 4;
+    const double ratio = 65.0 / static_cast<double>(total_mem);
+    FilteredHotCacheCountSketch fhcs(5, total_mem, ratio, 10, 99, true);
+    assert(fhcs.cache_cap() == 2);
+
+    // Keys 1(5), 2(4) enter cache initially; then key 3 arrives 10 times -> must overtake min(4)
+    // and write-back victim; then key 2 returns 20 times -> overtakes key 1 and re-enters without double counting!
+    std::vector<uint64_t> stream;
+    for (int i = 0; i < 5; ++i) stream.push_back(1);
+    for (int i = 0; i < 4; ++i) stream.push_back(2);
+    for (int i = 0; i < 10; ++i) stream.push_back(3);
+    for (int i = 0; i < 20; ++i) stream.push_back(2);
+    for (int i = 0; i < 3; ++i) stream.push_back(4); // cold item must NOT evict keys 2 or 3
+
+    for (uint64_t k : stream) {
+        fhcs.update(k);
+    }
+
+    assert(fhcs.estimate(1) == 5);
+    assert(fhcs.estimate(2) == 24);
+    assert(fhcs.estimate(3) == 10);
+    assert(fhcs.estimate(4) == 3);
+    auto top2 = fhcs.top_k(2);
+    assert(top2.size() == 2);
+    assert(top2[0].key == 2 && top2[1].key == 3);
+
+    // Strict memory equality check
+    CountSketch cs(5, static_cast<uint32_t>(total_mem / 20), 10, 99);
+    long diff = std::abs(static_cast<long>(cs.table_memory_bytes()) -
+                         static_cast<long>(fhcs.memory_bytes()));
+    assert(diff <= 20);
+    std::cout << "[PASS] test_filtered_hot_cache_conservation\n";
+}
+
+void test_tfhot_turnstile_conservation() {
+    const uint32_t t = 5;
+    const size_t total_mem = 24 * 3 + 40 + 5 * 10007 * 4;
+    const double ratio = 75.0 / static_cast<double>(total_mem);
+    TFHotCS tf(t, total_mem, ratio, 10, 123, 1.0, 0.5, true);
+    assert(tf.cache_cap() == 3);
+
+    ExactCounter exact;
+    auto push = [&](uint64_t k, int32_t d, int reps) {
+        for (int i = 0; i < reps; ++i) {
+            exact.add(k, d);
+            tf.update(k, d);
+        }
+    };
+
+    // Positive heavy hitter (1: +600), Negative heavy hitter (2: -500),
+    // Ephemeral heavy hitter (3: +400 then -400 -> 0), plus evictions & re-entries
+    push(1, 1, 300);
+    push(2, -1, 500);
+    push(3, 1, 400);
+    push(4, 1, 200);
+    push(3, -1, 400); // cancels to 0 and should drop to heap root for replacement
+    push(5, -1, 250);
+    push(1, 1, 300);  // key 1 re-enters / stays top
+
+    assert(tf.estimate(1) == 600);
+    assert(tf.estimate(2) == -500);
+    assert(tf.estimate(3) == 0);
+    assert(tf.estimate(4) == 200);
+    assert(tf.estimate(5) == -250);
+
+    auto top3 = tf.top_k_abs(3);
+    assert(top3.size() == 3);
+    assert(top3[0].key == 1 && top3[1].key == 2 && top3[2].key == 5);
+    std::cout << "[PASS] test_tfhot_turnstile_conservation\n";
+}
+
+void test_tfhot_max_change_sparse_dense_and_flush() {
+    const uint32_t t = 5;
+    const size_t total_mem = 24 * 4 + 40 + 5 * 10007 * 4;
+    const double ratio = 100.0 / static_cast<double>(total_mem);
+
+    TFHotCS s1_a(t, total_mem, ratio, 10, 777, 1.0, 1.0, true);
+    TFHotCS s2_a(t, total_mem, ratio, 10, 777, 1.0, 1.0, true);
+    TFHotCS s1_b(t, total_mem, ratio, 10, 777, 1.0, 1.0, true);
+    TFHotCS s2_b(t, total_mem, ratio, 10, 777, 1.0, 1.0, true);
+
+    std::vector<std::pair<uint64_t, int>> stream1 = {{10, 100}, {20, 300}, {30, 50}, {40, 10}, {50, 200}, {60, 80}};
+    std::vector<std::pair<uint64_t, int>> stream2 = {{10, 250}, {20, 120}, {30, 50}, {40, 400}, {50, 10}, {70, 90}};
+
+    for (auto [k, cnt] : stream1) {
+        for (int i = 0; i < cnt; ++i) {
+            s1_a.update(k, 1);
+            s1_b.update(k, 1);
+        }
+    }
+    for (auto [k, cnt] : stream2) {
+        for (int i = 0; i < cnt; ++i) {
+            s2_a.update(k, 1);
+            s2_b.update(k, 1);
+        }
+    }
+
+    // Sparse-Dense No-Flush Diff
+    auto sd = TFHotCS::diff_sparse_dense(s2_b, s1_b);
+    assert(sd.estimate(10) == 150);
+    assert(sd.estimate(20) == -180);
+    assert(sd.estimate(30) == 0);
+    assert(sd.estimate(40) == 390);
+    assert(sd.estimate(50) == -190);
+    assert(sd.estimate(60) == -80);
+    assert(sd.estimate(70) == 90);
+
+    // Flushed Diff
+    s1_a.flush();
+    s2_a.flush();
+    s2_a.subtract_flushed(s1_a);
+    assert(s2_a.sketch_estimate(10) == 150);
+    assert(s2_a.sketch_estimate(20) == -180);
+    assert(s2_a.sketch_estimate(40) == 390);
+    assert(s2_a.sketch_estimate(50) == -190);
+    std::cout << "[PASS] test_tfhot_max_change_sparse_dense_and_flush\n";
+}
+
+void test_tfhot_memory_and_row_sq_sum() {
+    const uint32_t t = 5;
+    for (size_t mem : {8192ULL, 16384ULL, 32768ULL, 65536ULL}) {
+        uint32_t b_cs = static_cast<uint32_t>(mem / (t * sizeof(int32_t)));
+        CountSketch cs(t, b_cs, 64, 1);
+        for (double alpha : {0.05, 0.10, 0.15, 0.20}) {
+            TFHotCS tf(t, mem, alpha, 64, 1, 1.0, 1.0, true);
+            assert(tf.memory_bytes() <= mem);
+            long diff = std::abs(static_cast<long>(cs.table_memory_bytes()) -
+                                 static_cast<long>(tf.memory_bytes()));
+            assert(diff <= static_cast<long>(t * sizeof(int32_t)));
+        }
+    }
+
+    // Verify exact row_sq_sum_ maintenance across mixed +/- updates & write-backs
+    TFHotCS tf(5, 8192, 0.20, 64, 55, 1.0, 0.5, true);
+    for (uint64_t i = 1; i <= 5000; ++i) {
+        uint64_t k = (i % 150) + 1;
+        int32_t d = (i % 7 == 0) ? -1 : 1;
+        tf.update(k, d);
+    }
+    const auto& tbl = tf.table();
+    const auto& sqs = tf.row_sq_sums();
+    uint32_t b = tf.sketch_b();
+    for (uint32_t r = 0; r < 5; ++r) {
+        int64_t exact_sq = 0;
+        for (uint32_t j = 0; j < b; ++j) {
+            int64_t v = tbl[static_cast<size_t>(r) * b + j];
+            exact_sq += v * v;
+        }
+        assert(sqs[r] == exact_sq);
+    }
+    std::cout << "[PASS] test_tfhot_memory_and_row_sq_sum\n";
+}
+
+int main() {
+    test_hash_unbiased_and_uniform();
+    test_count_sketch_exact_no_collision();
+    test_hot_cache_writeback_conservation();
+    test_filtered_hot_cache_conservation();
+    test_strict_memory_equality();
+    test_turnstile_subtraction();
+    test_tfhot_turnstile_conservation();
+    test_tfhot_max_change_sparse_dense_and_flush();
+    test_tfhot_memory_and_row_sq_sum();
+    std::cout << "All 9 unit tests passed!\n";
+    return 0;
+}

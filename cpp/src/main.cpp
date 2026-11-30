@@ -1,0 +1,685 @@
+#include "count_sketch.hpp"
+#include "exact_counter.hpp"
+#include "filtered_hot_cache_cs.hpp"
+#include "hot_cache_cs.hpp"
+#include "random_sampling.hpp"
+#include "tfhot_cs.hpp"
+#include "zipf_gen.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <random>
+#include <sstream>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+using namespace sketch;
+
+namespace {
+
+struct Config {
+    std::string mode = "zipf";
+    size_t n = 1000000;
+    size_t m = 100000;
+    double z = 1.0;
+    std::string input_path;
+    std::string alg = "all";
+    size_t mem_bytes = 32768;
+    uint32_t t = 5;
+    double cache_ratio = 0.15;
+    double alpha_mult = 1.0;
+    double c_noise = 1.0;
+    std::vector<size_t> ks = {32, 64, 128};
+    uint64_t seed = 42;
+    bool unbiased = true;
+};
+
+std::vector<size_t> parse_ks(const std::string& s) {
+    std::vector<size_t> ks;
+    std::stringstream ss(s);
+    std::string item;
+    while (std::getline(ss, item, ',')) {
+        if (!item.empty()) {
+            ks.push_back(std::stoull(item));
+        }
+    }
+    if (ks.empty()) ks.push_back(64);
+    return ks;
+}
+
+Config parse_args(int argc, char** argv) {
+    Config cfg;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        auto next_val = [&](const std::string& flag) -> std::string {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for " << flag << "\n";
+                std::exit(1);
+            }
+            return argv[++i];
+        };
+        if (arg == "--mode") cfg.mode = next_val(arg);
+        else if (arg == "--n") cfg.n = std::stoull(next_val(arg));
+        else if (arg == "--m") cfg.m = std::stoull(next_val(arg));
+        else if (arg == "--z") cfg.z = std::stod(next_val(arg));
+        else if (arg == "--input") cfg.input_path = next_val(arg);
+        else if (arg == "--alg") cfg.alg = next_val(arg);
+        else if (arg == "--mem_bytes") cfg.mem_bytes = std::stoull(next_val(arg));
+        else if (arg == "--t") cfg.t = static_cast<uint32_t>(std::stoul(next_val(arg)));
+        else if (arg == "--cache_ratio") cfg.cache_ratio = std::stod(next_val(arg));
+        else if (arg == "--alpha_mult") cfg.alpha_mult = std::stod(next_val(arg));
+        else if (arg == "--c_noise") cfg.c_noise = std::stod(next_val(arg));
+        else if (arg == "--k") cfg.ks = parse_ks(next_val(arg));
+        else if (arg == "--seed") cfg.seed = std::stoull(next_val(arg));
+        else if (arg == "--unbiased") cfg.unbiased = (std::stoi(next_val(arg)) != 0);
+        else {
+            std::cerr << "Unknown argument: " << arg << "\n";
+            std::exit(1);
+        }
+    }
+    return cfg;
+}
+
+std::vector<uint64_t> load_binary_stream(const std::string& path, size_t max_n) {
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) {
+        std::cerr << "Failed to open input file: " << path << "\n";
+        std::exit(1);
+    }
+    size_t file_bytes = static_cast<size_t>(ifs.tellg());
+    size_t total_items = file_bytes / sizeof(uint64_t);
+    if (max_n > 0 && max_n < total_items) {
+        total_items = max_n;
+    }
+    ifs.seekg(0, std::ios::beg);
+    std::vector<uint64_t> stream(total_items);
+    ifs.read(reinterpret_cast<char*>(stream.data()),
+             static_cast<std::streamsize>(total_items * sizeof(uint64_t)));
+    return stream;
+}
+
+struct KMetrics {
+    double precision = 0.0;
+    double recall = 0.0;
+    double topk_mae = 0.0;
+    double topk_rmse = 0.0;
+    double topk_are = 0.0;
+};
+
+struct AlgResult {
+    size_t memory_bytes = 0;
+    uint32_t b = 0;
+    size_t cache_cap = 0;
+    uint64_t evictions = 0;
+    double rho = 0.0;
+    double mops = 0.0;
+    double all_mae = 0.0;
+    double all_rmse = 0.0;
+    double all_are = 0.0;
+    std::vector<std::pair<size_t, KMetrics>> k_metrics;
+};
+
+template <typename Estimator>
+void evaluate_errors_and_ks(const Estimator& alg,
+                            const std::vector<ExactCounter::Entry>& exact_sorted,
+                            const std::vector<size_t>& ks,
+                            bool use_pass2_ranking,
+                            AlgResult& res) {
+    double sum_ae = 0.0;
+    double sum_se = 0.0;
+    double sum_re = 0.0;
+    size_t distinct = exact_sorted.size();
+
+    std::vector<std::pair<int64_t, uint64_t>> pass2_ranked;
+    if (use_pass2_ranking) {
+        pass2_ranked.reserve(distinct);
+    }
+
+    for (const auto& entry : exact_sorted) {
+        int64_t est = alg.estimate(entry.key);
+        double err = std::abs(static_cast<double>(est - entry.count));
+        double denom = static_cast<double>(std::max<int64_t>(1, std::llabs(entry.count)));
+        sum_ae += err;
+        sum_se += err * err;
+        sum_re += err / denom;
+        if (use_pass2_ranking) {
+            pass2_ranked.push_back({std::llabs(est), entry.key});
+        }
+    }
+    if (distinct > 0) {
+        res.all_mae = sum_ae / static_cast<double>(distinct);
+        res.all_rmse = std::sqrt(sum_se / static_cast<double>(distinct));
+        res.all_are = sum_re / static_cast<double>(distinct);
+    }
+
+    if (use_pass2_ranking) {
+        std::sort(pass2_ranked.begin(), pass2_ranked.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        });
+    }
+
+    for (size_t k : ks) {
+        size_t eff_k = std::min(k, distinct);
+        std::unordered_set<uint64_t> true_topk_set;
+        true_topk_set.reserve(eff_k * 2);
+
+        double tk_ae = 0.0;
+        double tk_se = 0.0;
+        double tk_re = 0.0;
+        for (size_t i = 0; i < eff_k; ++i) {
+            true_topk_set.insert(exact_sorted[i].key);
+            int64_t est = alg.estimate(exact_sorted[i].key);
+            double err = std::abs(static_cast<double>(est - exact_sorted[i].count));
+            double denom = static_cast<double>(std::max<int64_t>(1, std::llabs(exact_sorted[i].count)));
+            tk_ae += err;
+            tk_se += err * err;
+            tk_re += err / denom;
+        }
+
+        size_t tp = 0;
+        size_t pred_sz = 0;
+        if (use_pass2_ranking) {
+            pred_sz = std::min(k, pass2_ranked.size());
+            for (size_t i = 0; i < pred_sz; ++i) {
+                if (true_topk_set.count(pass2_ranked[i].second)) {
+                    ++tp;
+                }
+            }
+        } else {
+            auto pred_topk = alg.top_k(k);
+            pred_sz = pred_topk.size();
+            for (const auto& e : pred_topk) {
+                if (true_topk_set.count(e.key)) {
+                    ++tp;
+                }
+            }
+        }
+
+        KMetrics km;
+        km.precision = (pred_sz == 0) ? 0.0 : static_cast<double>(tp) / static_cast<double>(pred_sz);
+        km.recall = (eff_k == 0) ? 0.0 : static_cast<double>(tp) / static_cast<double>(eff_k);
+        if (eff_k > 0) {
+            km.topk_mae = tk_ae / static_cast<double>(eff_k);
+            km.topk_rmse = std::sqrt(tk_se / static_cast<double>(eff_k));
+            km.topk_are = tk_re / static_cast<double>(eff_k);
+        }
+        res.k_metrics.push_back({k, km});
+    }
+}
+
+template <typename SketchType>
+AlgResult run_and_evaluate(SketchType& alg,
+                           const std::vector<uint64_t>& stream,
+                           const std::vector<ExactCounter::Entry>& exact_sorted,
+                           const std::vector<size_t>& ks,
+                           size_t memory_bytes,
+                           uint32_t b,
+                           size_t cache_cap,
+                           uint64_t evictions = 0,
+                           double rho = 0.0) {
+    auto t0 = std::chrono::steady_clock::now();
+    for (uint64_t key : stream) {
+        alg.update(key);
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    double elapsed_s = std::chrono::duration<double>(t1 - t0).count();
+
+    AlgResult res;
+    res.memory_bytes = memory_bytes;
+    res.b = b;
+    res.cache_cap = cache_cap;
+    res.evictions = evictions;
+    res.rho = rho;
+    res.mops = (elapsed_s > 0.0) ? (static_cast<double>(stream.size()) / elapsed_s / 1e6) : 0.0;
+
+    evaluate_errors_and_ks(alg, exact_sorted, ks, false, res);
+    return res;
+}
+
+void print_alg_json(const std::string& name, const AlgResult& r, bool trailing_comma) {
+    std::cout << "\"" << name << "\": {"
+              << "\"memory_bytes\": " << r.memory_bytes << ", "
+              << "\"b\": " << r.b << ", "
+              << "\"cache_cap\": " << r.cache_cap << ", "
+              << "\"evictions\": " << r.evictions << ", "
+              << "\"rho\": " << std::fixed << std::setprecision(6) << r.rho << ", "
+              << "\"mops\": " << std::setprecision(4) << r.mops << ", "
+              << "\"all_mae\": " << std::setprecision(6) << r.all_mae << ", "
+              << "\"all_rmse\": " << r.all_rmse << ", "
+              << "\"all_are\": " << r.all_are << ", "
+              << "\"k_metrics\": {";
+    for (size_t i = 0; i < r.k_metrics.size(); ++i) {
+        size_t k = r.k_metrics[i].first;
+        const auto& km = r.k_metrics[i].second;
+        std::cout << "\"" << k << "\": {"
+                  << "\"precision\": " << km.precision << ", "
+                  << "\"recall\": " << km.recall << ", "
+                  << "\"topk_mae\": " << km.topk_mae << ", "
+                  << "\"topk_rmse\": " << km.topk_rmse << ", "
+                  << "\"topk_are\": " << km.topk_are << "}";
+        if (i + 1 < r.k_metrics.size()) std::cout << ", ";
+    }
+    std::cout << "}}";
+    if (trailing_comma) std::cout << ", ";
+}
+
+void print_json_response(size_t n_items,
+                         size_t distinct,
+                         const Config& cfg,
+                         double res_f2_k64,
+                         double gamma_k64,
+                         const std::vector<std::pair<std::string, AlgResult>>& results) {
+    std::cout << "{"
+              << "\"n\": " << n_items << ", "
+              << "\"distinct\": " << distinct << ", "
+              << "\"mem_bytes_budget\": " << cfg.mem_bytes << ", "
+              << "\"t\": " << cfg.t << ", "
+              << "\"cache_ratio\": " << cfg.cache_ratio << ", "
+              << "\"alpha_mult\": " << cfg.alpha_mult << ", "
+              << "\"c_noise\": " << cfg.c_noise << ", "
+              << "\"residual_f2_k64\": " << std::fixed << std::setprecision(4) << res_f2_k64 << ", "
+              << "\"gamma_k64\": " << std::setprecision(6) << gamma_k64 << ", "
+              << "\"results\": {";
+    for (size_t i = 0; i < results.size(); ++i) {
+        print_alg_json(results[i].first, results[i].second, i + 1 < results.size());
+    }
+    std::cout << "}}\n";
+}
+
+int run_turnstile_mode(const Config& cfg) {
+    struct Event {
+        uint64_t key;
+        int32_t delta;
+    };
+
+    // Build synthetic Turnstile stream: positive Zipf + negative heavy hitters + ephemeral cancel items
+    std::vector<Event> events;
+    events.reserve(cfg.n + 200000);
+
+    size_t pos_n = cfg.n / 2;
+    ZipfGenerator pos_gen(cfg.m, cfg.z, cfg.seed);
+    for (size_t i = 0; i < pos_n; ++i) {
+        events.push_back({1000ULL + pos_gen.next(), 1});
+    }
+
+    size_t neg_n = cfg.n / 4;
+    ZipfGenerator neg_gen(15000, cfg.z, cfg.seed + 7);
+    for (size_t i = 0; i < neg_n; ++i) {
+        events.push_back({1000000ULL + neg_gen.next(), -1});
+    }
+
+    // 20 ephemeral heavy hitters: +3000 in first half, -3000 in second half (net = 0)
+    std::vector<Event> first_half;
+    std::vector<Event> second_half;
+    first_half.reserve(events.size() / 2 + 60000);
+    second_half.reserve(events.size() / 2 + 60000);
+
+    for (size_t i = 0; i < events.size(); ++i) {
+        if (i % 2 == 0) first_half.push_back(events[i]);
+        else second_half.push_back(events[i]);
+    }
+    for (uint64_t k = 1; k <= 20; ++k) {
+        for (int r = 0; r < 3000; ++r) {
+            first_half.push_back({k, 1});
+            second_half.push_back({k, -1});
+        }
+    }
+    std::mt19937_64 shuf_rng(cfg.seed + 99);
+    std::shuffle(first_half.begin(), first_half.end(), shuf_rng);
+    std::shuffle(second_half.begin(), second_half.end(), shuf_rng);
+
+    std::vector<Event> stream;
+    stream.reserve(first_half.size() + second_half.size());
+    stream.insert(stream.end(), first_half.begin(), first_half.end());
+    stream.insert(stream.end(), second_half.begin(), second_half.end());
+
+    ExactCounter exact;
+    for (const auto& ev : stream) {
+        exact.add(ev.key, ev.delta);
+    }
+    std::vector<ExactCounter::Entry> exact_sorted;
+    exact_sorted.reserve(exact.raw_map().size());
+    for (const auto& kv : exact.raw_map()) {
+        exact_sorted.push_back({kv.first, kv.second});
+    }
+    std::sort(exact_sorted.begin(), exact_sorted.end(), [](const auto& a, const auto& b) {
+        int64_t va = std::llabs(a.count);
+        int64_t vb = std::llabs(b.count);
+        if (va != vb) return va > vb;
+        return a.key < b.key;
+    });
+
+    size_t max_k = *std::max_element(cfg.ks.begin(), cfg.ks.end());
+    uint32_t heap_k = static_cast<uint32_t>(max_k);
+    uint32_t b_cs = static_cast<uint32_t>(
+        std::max<size_t>(1, cfg.mem_bytes / (static_cast<size_t>(cfg.t) * sizeof(int32_t))));
+
+    double res_f2_k64 = 0.0;
+    for (size_t i = 64; i < exact_sorted.size(); ++i) {
+        double c = static_cast<double>(exact_sorted[i].count);
+        res_f2_k64 += c * c;
+    }
+    double gamma_k64 = std::sqrt(res_f2_k64 / static_cast<double>(b_cs));
+
+    std::vector<std::pair<std::string, AlgResult>> results;
+    if (cfg.alg == "cs" || cfg.alg == "all") {
+        CountSketch cs(cfg.t, b_cs, heap_k, cfg.seed + 101);
+        auto t0 = std::chrono::steady_clock::now();
+        for (const auto& ev : stream) {
+            cs.update_turnstile(ev.key, ev.delta);
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        double elapsed = std::chrono::duration<double>(t1 - t0).count();
+        AlgResult r;
+        r.memory_bytes = cs.table_memory_bytes();
+        r.b = b_cs;
+        r.mops = (elapsed > 0.0) ? (static_cast<double>(stream.size()) / elapsed / 1e6) : 0.0;
+
+        // Wrap top_k to return top_k_abs from heap_
+        struct CSWrapper {
+            const CountSketch& ref;
+            int64_t estimate(uint64_t k) const { return ref.estimate(k); }
+            std::vector<IndexedMinHeap::Entry> top_k(size_t k) const { return ref.top_k(k); }
+        } wrap{cs};
+        evaluate_errors_and_ks(wrap, exact_sorted, cfg.ks, false, r);
+        results.push_back({"cs", r});
+    }
+
+    if (cfg.alg == "tfhot_cs" || cfg.alg == "all") {
+        TFHotCS tf(cfg.t, cfg.mem_bytes, cfg.cache_ratio, heap_k, cfg.seed + 101,
+                   cfg.alpha_mult, cfg.c_noise, cfg.unbiased);
+        auto t0 = std::chrono::steady_clock::now();
+        for (const auto& ev : stream) {
+            tf.update(ev.key, ev.delta);
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        double elapsed = std::chrono::duration<double>(t1 - t0).count();
+        AlgResult r;
+        r.memory_bytes = tf.memory_bytes();
+        r.b = tf.sketch_b();
+        r.cache_cap = tf.cache_cap();
+        r.evictions = tf.evictions();
+        r.rho = tf.estimate_rho();
+        r.mops = (elapsed > 0.0) ? (static_cast<double>(stream.size()) / elapsed / 1e6) : 0.0;
+
+        struct TFWrapper {
+            const TFHotCS& ref;
+            int64_t estimate(uint64_t k) const { return ref.estimate(k); }
+            std::vector<IndexedMinHeap::Entry> top_k(size_t k) const { return ref.top_k_abs(k); }
+        } wrap{tf};
+        evaluate_errors_and_ks(wrap, exact_sorted, cfg.ks, false, r);
+        results.push_back({"tfhot_cs", r});
+    }
+
+    print_json_response(stream.size(), exact_sorted.size(), cfg, res_f2_k64, gamma_k64, results);
+    return 0;
+}
+
+int run_max_change_mode(const Config& cfg) {
+    if (cfg.input_path.empty()) {
+        std::cerr << "--input is required for --mode max_change\n";
+        return 1;
+    }
+    auto full = load_binary_stream(cfg.input_path, 0);
+    if (full.size() < 2) {
+        std::cerr << "Stream too short for max_change split\n";
+        return 1;
+    }
+    size_t mid = full.size() / 2;
+    std::vector<uint64_t> s1(full.begin(), full.begin() + static_cast<std::ptrdiff_t>(mid));
+    std::vector<uint64_t> s2(full.begin() + static_cast<std::ptrdiff_t>(mid), full.end());
+
+    ExactCounter ex1, ex2;
+    for (uint64_t k : s1) ex1.add(k, 1);
+    for (uint64_t k : s2) ex2.add(k, 1);
+
+    std::unordered_set<uint64_t> all_keys;
+    all_keys.reserve(ex1.distinct_items() + ex2.distinct_items());
+    for (const auto& kv : ex1.raw_map()) all_keys.insert(kv.first);
+    for (const auto& kv : ex2.raw_map()) all_keys.insert(kv.first);
+
+    std::vector<ExactCounter::Entry> exact_diff_sorted;
+    exact_diff_sorted.reserve(all_keys.size());
+    for (uint64_t k : all_keys) {
+        exact_diff_sorted.push_back({k, ex2.count(k) - ex1.count(k)});
+    }
+    std::sort(exact_diff_sorted.begin(), exact_diff_sorted.end(), [](const auto& a, const auto& b) {
+        int64_t va = std::llabs(a.count);
+        int64_t vb = std::llabs(b.count);
+        if (va != vb) return va > vb;
+        return a.key < b.key;
+    });
+
+    size_t max_k = *std::max_element(cfg.ks.begin(), cfg.ks.end());
+    uint32_t heap_k = static_cast<uint32_t>(max_k);
+    uint32_t b_cs = static_cast<uint32_t>(
+        std::max<size_t>(1, cfg.mem_bytes / (static_cast<size_t>(cfg.t) * sizeof(int32_t))));
+
+    double res_f2_k64 = 0.0;
+    for (size_t i = 64; i < exact_diff_sorted.size(); ++i) {
+        double c = static_cast<double>(exact_diff_sorted[i].count);
+        res_f2_k64 += c * c;
+    }
+    double gamma_k64 = std::sqrt(res_f2_k64 / static_cast<double>(b_cs));
+
+    std::vector<std::pair<std::string, AlgResult>> results;
+
+    if (cfg.alg == "cs" || cfg.alg == "all") {
+        CountSketch cs1(cfg.t, b_cs, 0, cfg.seed + 101);
+        CountSketch cs2(cfg.t, b_cs, 0, cfg.seed + 101);
+        auto t0 = std::chrono::steady_clock::now();
+        for (uint64_t k : s1) cs1.add_only(k, 1);
+        for (uint64_t k : s2) cs2.add_only(k, 1);
+        cs2.subtract(cs1);
+        auto t1 = std::chrono::steady_clock::now();
+        double elapsed = std::chrono::duration<double>(t1 - t0).count();
+
+        AlgResult r;
+        r.memory_bytes = cs2.table_memory_bytes();
+        r.b = b_cs;
+        r.mops = (elapsed > 0.0) ? (static_cast<double>(full.size()) / elapsed / 1e6) : 0.0;
+        evaluate_errors_and_ks(cs2, exact_diff_sorted, cfg.ks, true, r);
+        results.push_back({"cs", r});
+    }
+
+    if (cfg.alg == "tfhot_flushed" || cfg.alg == "tfhot_cs" || cfg.alg == "all") {
+        TFHotCS tf1(cfg.t, cfg.mem_bytes, cfg.cache_ratio, heap_k, cfg.seed + 101,
+                    cfg.alpha_mult, cfg.c_noise, cfg.unbiased);
+        TFHotCS tf2(cfg.t, cfg.mem_bytes, cfg.cache_ratio, heap_k, cfg.seed + 101,
+                    cfg.alpha_mult, cfg.c_noise, cfg.unbiased);
+        auto t0 = std::chrono::steady_clock::now();
+        for (uint64_t k : s1) tf1.update(k, 1);
+        for (uint64_t k : s2) tf2.update(k, 1);
+        tf1.flush();
+        tf2.flush();
+        tf2.subtract_flushed(tf1);
+        auto t1 = std::chrono::steady_clock::now();
+        double elapsed = std::chrono::duration<double>(t1 - t0).count();
+
+        AlgResult r;
+        r.memory_bytes = tf2.memory_bytes();
+        r.b = tf2.sketch_b();
+        r.cache_cap = tf2.cache_cap();
+        r.evictions = tf1.evictions() + tf2.evictions();
+        r.mops = (elapsed > 0.0) ? (static_cast<double>(full.size()) / elapsed / 1e6) : 0.0;
+        struct FlushedWrap {
+            const TFHotCS& ref;
+            int64_t estimate(uint64_t k) const { return ref.sketch_estimate(k); }
+            std::vector<IndexedMinHeap::Entry> top_k(size_t) const { return {}; }
+        } wrap{tf2};
+        evaluate_errors_and_ks(wrap, exact_diff_sorted, cfg.ks, true, r);
+        results.push_back({"tfhot_flushed", r});
+    }
+
+    if (cfg.alg == "tfhot_sparse_dense" || cfg.alg == "tfhot_cs" || cfg.alg == "all") {
+        TFHotCS tf1(cfg.t, cfg.mem_bytes, cfg.cache_ratio, heap_k, cfg.seed + 101,
+                    cfg.alpha_mult, cfg.c_noise, cfg.unbiased);
+        TFHotCS tf2(cfg.t, cfg.mem_bytes, cfg.cache_ratio, heap_k, cfg.seed + 101,
+                    cfg.alpha_mult, cfg.c_noise, cfg.unbiased);
+        auto t0 = std::chrono::steady_clock::now();
+        for (uint64_t k : s1) tf1.update(k, 1);
+        for (uint64_t k : s2) tf2.update(k, 1);
+        auto diff = TFHotCS::diff_sparse_dense(tf2, tf1);
+        auto t1 = std::chrono::steady_clock::now();
+        double elapsed = std::chrono::duration<double>(t1 - t0).count();
+
+        AlgResult r;
+        r.memory_bytes = tf2.memory_bytes();
+        r.b = tf2.sketch_b();
+        r.cache_cap = tf2.cache_cap();
+        r.evictions = tf1.evictions() + tf2.evictions();
+        r.rho = 0.5 * (tf1.estimate_rho() + tf2.estimate_rho());
+        r.mops = (elapsed > 0.0) ? (static_cast<double>(full.size()) / elapsed / 1e6) : 0.0;
+        struct SDWrap {
+            const TFHotCS::SparseDenseDiff& ref;
+            int64_t estimate(uint64_t k) const { return ref.estimate(k); }
+            std::vector<IndexedMinHeap::Entry> top_k(size_t) const { return {}; }
+        } wrap{diff};
+        evaluate_errors_and_ks(wrap, exact_diff_sorted, cfg.ks, true, r);
+        results.push_back({"tfhot_sparse_dense", r});
+    }
+
+    print_json_response(full.size(), exact_diff_sorted.size(), cfg, res_f2_k64, gamma_k64, results);
+    return 0;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    Config cfg = parse_args(argc, argv);
+
+    if (cfg.mode == "turnstile") {
+        return run_turnstile_mode(cfg);
+    }
+    if (cfg.mode == "max_change") {
+        return run_max_change_mode(cfg);
+    }
+
+    std::vector<uint64_t> stream;
+    if (cfg.mode == "zipf") {
+        ZipfGenerator gen(cfg.m, cfg.z, cfg.seed);
+        stream.resize(cfg.n);
+        for (size_t i = 0; i < cfg.n; ++i) {
+            stream[i] = gen.next();
+        }
+    } else if (cfg.mode == "cold_burst") {
+        ZipfGenerator gen(cfg.m, cfg.z, cfg.seed);
+        const size_t burst_len = 200000;
+        stream.reserve(cfg.n + burst_len);
+        size_t mid = cfg.n / 2;
+        for (size_t i = 0; i < mid; ++i) {
+            stream.push_back(gen.next());
+        }
+        for (size_t i = 0; i < burst_len; ++i) {
+            stream.push_back(10000000ULL + static_cast<uint64_t>(i));
+        }
+        for (size_t i = mid; i < cfg.n; ++i) {
+            stream.push_back(gen.next());
+        }
+    } else if (cfg.mode == "file") {
+        if (cfg.input_path.empty()) {
+            std::cerr << "--input is required when --mode file\n";
+            return 1;
+        }
+        size_t max_n = 0;
+        for (int i = 1; i < argc; ++i) {
+            if (std::string(argv[i]) == "--n") max_n = cfg.n;
+        }
+        stream = load_binary_stream(cfg.input_path, max_n);
+    } else {
+        std::cerr << "Invalid --mode: " << cfg.mode << "\n";
+        return 1;
+    }
+
+    ExactCounter exact;
+    for (uint64_t key : stream) {
+        exact.add(key, 1);
+    }
+    auto exact_sorted = exact.sorted_desc();
+    size_t distinct = exact_sorted.size();
+
+    size_t max_k = *std::max_element(cfg.ks.begin(), cfg.ks.end());
+    uint32_t heap_k = static_cast<uint32_t>(max_k);
+
+    uint32_t b_cs = static_cast<uint32_t>(
+        std::max<size_t>(1, cfg.mem_bytes / (static_cast<size_t>(cfg.t) * sizeof(int32_t))));
+
+    double res_f2_k64 = 0.0;
+    for (size_t i = 64; i < exact_sorted.size(); ++i) {
+        double c = static_cast<double>(exact_sorted[i].count);
+        res_f2_k64 += c * c;
+    }
+    double gamma_k64 = std::sqrt(res_f2_k64 / static_cast<double>(b_cs));
+
+    bool run_cs = (cfg.alg == "cs" || cfg.alg == "all");
+    bool run_hot = (cfg.alg == "hot_cs" || cfg.alg == "all");
+    bool run_fhot = (cfg.alg == "fhot_cs" || cfg.alg == "all");
+    bool run_tfhot = (cfg.alg == "tfhot_cs" || cfg.alg == "all");
+    bool run_samp = (cfg.alg == "sampling" || cfg.alg == "all");
+
+    std::vector<std::pair<std::string, AlgResult>> results;
+    if (run_cs) {
+        CountSketch cs(cfg.t, b_cs, heap_k, cfg.seed + 101);
+        results.push_back({"cs", run_and_evaluate(cs, stream, exact_sorted, cfg.ks,
+                                                  cs.table_memory_bytes(), b_cs, 0)});
+    }
+    if (run_hot) {
+        HotCacheCountSketch hcs(cfg.t, cfg.mem_bytes, cfg.cache_ratio, heap_k,
+                                cfg.seed + 101, cfg.unbiased);
+        results.push_back({"hot_cs", run_and_evaluate(hcs, stream, exact_sorted, cfg.ks,
+                                                      hcs.memory_bytes(), hcs.sketch_b(), hcs.cache_cap())});
+    }
+    if (run_fhot) {
+        FilteredHotCacheCountSketch fhcs(cfg.t, cfg.mem_bytes, cfg.cache_ratio, heap_k,
+                                         cfg.seed + 101, cfg.unbiased);
+        auto t0 = std::chrono::steady_clock::now();
+        for (uint64_t key : stream) {
+            fhcs.update(key);
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        double elapsed = std::chrono::duration<double>(t1 - t0).count();
+        AlgResult r;
+        r.memory_bytes = fhcs.memory_bytes();
+        r.b = fhcs.sketch_b();
+        r.cache_cap = fhcs.cache_cap();
+        r.evictions = fhcs.evictions();
+        r.mops = (elapsed > 0.0) ? (static_cast<double>(stream.size()) / elapsed / 1e6) : 0.0;
+        evaluate_errors_and_ks(fhcs, exact_sorted, cfg.ks, false, r);
+        results.push_back({"fhot_cs", r});
+    }
+    if (run_tfhot) {
+        TFHotCS tf(cfg.t, cfg.mem_bytes, cfg.cache_ratio, heap_k, cfg.seed + 101,
+                   cfg.alpha_mult, cfg.c_noise, cfg.unbiased);
+        auto t0 = std::chrono::steady_clock::now();
+        for (uint64_t key : stream) {
+            tf.update(key, 1);
+        }
+        auto t1 = std::chrono::steady_clock::now();
+        double elapsed = std::chrono::duration<double>(t1 - t0).count();
+        AlgResult r;
+        r.memory_bytes = tf.memory_bytes();
+        r.b = tf.sketch_b();
+        r.cache_cap = tf.cache_cap();
+        r.evictions = tf.evictions();
+        r.rho = tf.estimate_rho();
+        r.mops = (elapsed > 0.0) ? (static_cast<double>(stream.size()) / elapsed / 1e6) : 0.0;
+        evaluate_errors_and_ks(tf, exact_sorted, cfg.ks, false, r);
+        results.push_back({"tfhot_cs", r});
+    }
+    if (run_samp) {
+        ConciseSampling rs(cfg.mem_bytes, cfg.seed + 202);
+        results.push_back({"sampling", run_and_evaluate(rs, stream, exact_sorted, cfg.ks,
+                                                        rs.memory_bytes(), 0, rs.max_entries())});
+    }
+
+    print_json_response(stream.size(), distinct, cfg, res_f2_k64, gamma_k64, results);
+    return 0;
+}

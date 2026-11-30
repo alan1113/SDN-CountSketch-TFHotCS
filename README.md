@@ -1,0 +1,66 @@
+# Count-Sketch (ICALP 2002) Reproduction & `TFHot-CS`
+
+> **Team**: 温竣翔、陳宥家  
+> **Reference Paper**: Moses Charikar, Kevin Chen, Martin Farach-Colton, *"Finding Frequent Items in Data Streams"*, ICALP 2002 ([3-540-45465-9_59.pdf](3-540-45465-9_59.pdf))  
+> **Full Experiment Report**: [實驗報告.md](實驗報告.md)
+
+## Overview
+
+This repository provides a C++20 + Python experimental framework that:
+1. Reproduces **Count-Sketch** and **Concise Sampling** from Charikar et al. (ICALP 2002), validating Theorem 1 / Lemma 4 $L_2$ bounds and Table 1 space regimes.
+2. Evaluates **Pure LRU Hot-Cache (`hot_cs`)**, **Admission-Filtered Hot-Cache (`fhot_cs`)**, and our original **Noise-Aware Turnstile Filtered Hot-Cache (`TFHot-CS`)** under strictly equal total memory budgets.
+3. Benchmarks all architectures on synthetic Zipfian, adversarial cold-burst, Turnstile insert/delete, and **MAWI Traffic Archive** (`202501011400.pcap.gz`, 5M packets) single-pass and dual-window Max-Change workloads.
+
+## Repository Structure
+
+```text
+├── cpp/
+│   ├── include/
+│   │   ├── hash.hpp                 # 2-universal Mersenne prime (2^61-1) hash family
+│   │   ├── min_heap.hpp             # O(log k) Indexed Min-Heap
+│   │   ├── exact_counter.hpp        # Exact ground truth & F2 oracle
+│   │   ├── count_sketch.hpp         # Pure Count-Sketch (ICALP 2002)
+│   │   ├── random_sampling.hpp      # Fixed-memory Concise Sampling [GM98]
+│   │   ├── hot_cache_cs.hpp         # Flat 32B/entry Pure LRU Hot-Cache + Write-Back
+│   │   ├── filtered_hot_cache_cs.hpp# 32B/entry Admission-Filtered Hot-Cache
+│   │   ├── tfhot_cs.hpp             # 24B/entry Noise-Aware Turnstile Filtered Hot-Cache
+│   │   └── zipf_gen.hpp             # O(1) Vose Alias Method Zipfian generator
+│   ├── src/main.cpp                 # Unified benchmark CLI (build/bench)
+│   └── tests/test_sketches.cpp      # 9 unit tests (build/test_sketches)
+├── python/
+│   ├── parse_mawi.py                # Streaming MAWI .pcap.gz downloader & parser
+│   ├── run_experiments.py           # Exp 1–4 benchmark runner
+│   ├── run_tfhot_experiments.py     # TFHot-CS ablation, cold-burst, Turnstile & Max-Change
+│   ├── run_supplementary_experiments.py # Cache-ratio, t-sensitivity & clean MAWI benchmarks
+│   └── plot_all_report_figures.py   # Unified 7-figure 300-DPI generator
+├── data/                            # mawi_stats.json (run parse_mawi.py to generate .bin files)
+├── results/                         # Benchmark CSV outputs
+├── figures/                         # 7 publication-grade PNG figures
+├── Makefile
+└── 實驗報告.md                       # Complete Traditional Chinese experiment report
+```
+
+## Quick Start
+
+```bash
+# 1. Build C++20 engine and run all 9 unit tests
+make all && make test
+
+# 2. Set up Python environment
+python3 -m venv .venv
+.venv/bin/pip install numpy pandas matplotlib
+
+# 3. Stream-parse 5M IP packets from MAWI Traffic Archive
+.venv/bin/python python/parse_mawi.py \
+  --url http://mawi.nezu.wide.ad.jp/mawi/samplepoint-F/2025/202501011400.pcap.gz \
+  --max-packets 5000000 \
+  --output-5tuple data/mawi_5tuple.bin \
+  --output-srcip data/mawi_srcip.bin \
+  --stats-json data/mawi_stats.json
+
+# 4. Run benchmarks and generate figures
+.venv/bin/python python/run_experiments.py --workers 4 --only 1,2,3
+.venv/bin/python python/run_tfhot_experiments.py --workers 4
+.venv/bin/python python/run_supplementary_experiments.py --workers 4
+.venv/bin/python python/plot_all_report_figures.py
+```
