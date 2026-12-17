@@ -108,6 +108,8 @@ std::vector<uint64_t> load_binary_stream(const std::string& path, size_t max_n) 
 struct KMetrics {
     double precision = 0.0;
     double recall = 0.0;
+    double pass2_precision = 0.0;
+    double pass2_recall = 0.0;
     double topk_mae = 0.0;
     double topk_rmse = 0.0;
     double topk_are = 0.0;
@@ -130,7 +132,7 @@ template <typename Estimator>
 void evaluate_errors_and_ks(const Estimator& alg,
                             const std::vector<ExactCounter::Entry>& exact_sorted,
                             const std::vector<size_t>& ks,
-                            bool use_pass2_ranking,
+                            bool compute_pass2,
                             AlgResult& res) {
     double sum_ae = 0.0;
     double sum_se = 0.0;
@@ -138,7 +140,7 @@ void evaluate_errors_and_ks(const Estimator& alg,
     size_t distinct = exact_sorted.size();
 
     std::vector<std::pair<int64_t, uint64_t>> pass2_ranked;
-    if (use_pass2_ranking) {
+    if (compute_pass2) {
         pass2_ranked.reserve(distinct);
     }
 
@@ -149,7 +151,7 @@ void evaluate_errors_and_ks(const Estimator& alg,
         sum_ae += err;
         sum_se += err * err;
         sum_re += err / denom;
-        if (use_pass2_ranking) {
+        if (compute_pass2) {
             pass2_ranked.push_back({std::llabs(est), entry.key});
         }
     }
@@ -159,7 +161,7 @@ void evaluate_errors_and_ks(const Estimator& alg,
         res.all_are = sum_re / static_cast<double>(distinct);
     }
 
-    if (use_pass2_ranking) {
+    if (compute_pass2) {
         std::sort(pass2_ranked.begin(), pass2_ranked.end(), [](const auto& a, const auto& b) {
             if (a.first != b.first) return a.first > b.first;
             return a.second < b.second;
@@ -184,28 +186,29 @@ void evaluate_errors_and_ks(const Estimator& alg,
             tk_re += err / denom;
         }
 
+        auto pred_topk = alg.top_k(k);
         size_t tp = 0;
-        size_t pred_sz = 0;
-        if (use_pass2_ranking) {
-            pred_sz = std::min(k, pass2_ranked.size());
-            for (size_t i = 0; i < pred_sz; ++i) {
-                if (true_topk_set.count(pass2_ranked[i].second)) {
-                    ++tp;
-                }
-            }
-        } else {
-            auto pred_topk = alg.top_k(k);
-            pred_sz = pred_topk.size();
-            for (const auto& e : pred_topk) {
-                if (true_topk_set.count(e.key)) {
-                    ++tp;
-                }
+        size_t pred_sz = pred_topk.size();
+        for (const auto& e : pred_topk) {
+            if (true_topk_set.count(e.key)) {
+                ++tp;
             }
         }
 
         KMetrics km;
         km.precision = (pred_sz == 0) ? 0.0 : static_cast<double>(tp) / static_cast<double>(pred_sz);
         km.recall = (eff_k == 0) ? 0.0 : static_cast<double>(tp) / static_cast<double>(eff_k);
+        if (compute_pass2) {
+            size_t p2_sz = std::min(k, pass2_ranked.size());
+            size_t p2_tp = 0;
+            for (size_t i = 0; i < p2_sz; ++i) {
+                if (true_topk_set.count(pass2_ranked[i].second)) {
+                    ++p2_tp;
+                }
+            }
+            km.pass2_precision = (p2_sz == 0) ? 0.0 : static_cast<double>(p2_tp) / static_cast<double>(p2_sz);
+            km.pass2_recall = (eff_k == 0) ? 0.0 : static_cast<double>(p2_tp) / static_cast<double>(eff_k);
+        }
         if (eff_k > 0) {
             km.topk_mae = tk_ae / static_cast<double>(eff_k);
             km.topk_rmse = std::sqrt(tk_se / static_cast<double>(eff_k));
@@ -262,6 +265,8 @@ void print_alg_json(const std::string& name, const AlgResult& r, bool trailing_c
         std::cout << "\"" << k << "\": {"
                   << "\"precision\": " << km.precision << ", "
                   << "\"recall\": " << km.recall << ", "
+                  << "\"pass2_precision\": " << km.pass2_precision << ", "
+                  << "\"pass2_recall\": " << km.pass2_recall << ", "
                   << "\"topk_mae\": " << km.topk_mae << ", "
                   << "\"topk_rmse\": " << km.topk_rmse << ", "
                   << "\"topk_are\": " << km.topk_are << "}";
@@ -359,8 +364,7 @@ int run_turnstile_mode(const Config& cfg) {
 
     size_t max_k = *std::max_element(cfg.ks.begin(), cfg.ks.end());
     uint32_t heap_k = static_cast<uint32_t>(max_k);
-    uint32_t b_cs = static_cast<uint32_t>(
-        std::max<size_t>(1, cfg.mem_bytes / (static_cast<size_t>(cfg.t) * sizeof(int32_t))));
+    uint32_t b_cs = CountSketch::compute_b_from_budget(cfg.t, cfg.mem_bytes, heap_k);
 
     double res_f2_k64 = 0.0;
     for (size_t i = 64; i < exact_sorted.size(); ++i) {
@@ -379,7 +383,7 @@ int run_turnstile_mode(const Config& cfg) {
         auto t1 = std::chrono::steady_clock::now();
         double elapsed = std::chrono::duration<double>(t1 - t0).count();
         AlgResult r;
-        r.memory_bytes = cs.table_memory_bytes();
+        r.memory_bytes = cs.memory_bytes();
         r.b = b_cs;
         r.mops = (elapsed > 0.0) ? (static_cast<double>(stream.size()) / elapsed / 1e6) : 0.0;
 
@@ -460,8 +464,7 @@ int run_max_change_mode(const Config& cfg) {
 
     size_t max_k = *std::max_element(cfg.ks.begin(), cfg.ks.end());
     uint32_t heap_k = static_cast<uint32_t>(max_k);
-    uint32_t b_cs = static_cast<uint32_t>(
-        std::max<size_t>(1, cfg.mem_bytes / (static_cast<size_t>(cfg.t) * sizeof(int32_t))));
+    uint32_t b_cs = CountSketch::compute_b_from_budget(cfg.t, cfg.mem_bytes, heap_k);
 
     double res_f2_k64 = 0.0;
     for (size_t i = 64; i < exact_diff_sorted.size(); ++i) {
@@ -473,20 +476,43 @@ int run_max_change_mode(const Config& cfg) {
     std::vector<std::pair<std::string, AlgResult>> results;
 
     if (cfg.alg == "cs" || cfg.alg == "all") {
-        CountSketch cs1(cfg.t, b_cs, 0, cfg.seed + 101);
-        CountSketch cs2(cfg.t, b_cs, 0, cfg.seed + 101);
+        CountSketch cs1(cfg.t, b_cs, heap_k, cfg.seed + 101);
+        CountSketch cs2(cfg.t, b_cs, heap_k, cfg.seed + 101);
         auto t0 = std::chrono::steady_clock::now();
-        for (uint64_t k : s1) cs1.add_only(k, 1);
-        for (uint64_t k : s2) cs2.add_only(k, 1);
+        for (uint64_t k : s1) cs1.update(k);
+        for (uint64_t k : s2) cs2.update(k);
         cs2.subtract(cs1);
+        std::unordered_set<uint64_t> cand_set;
+        cand_set.reserve(cs1.heap().size() + cs2.heap().size());
+        for (const auto& e : cs1.heap().entries()) cand_set.insert(e.key);
+        for (const auto& e : cs2.heap().entries()) cand_set.insert(e.key);
+        std::vector<uint64_t> cand(cand_set.begin(), cand_set.end());
         auto t1 = std::chrono::steady_clock::now();
         double elapsed = std::chrono::duration<double>(t1 - t0).count();
 
         AlgResult r;
-        r.memory_bytes = cs2.table_memory_bytes();
+        r.memory_bytes = cs2.memory_bytes();
         r.b = b_cs;
         r.mops = (elapsed > 0.0) ? (static_cast<double>(full.size()) / elapsed / 1e6) : 0.0;
-        evaluate_errors_and_ks(cs2, exact_diff_sorted, cfg.ks, true, r);
+        struct CSWrap {
+            const CountSketch& ref;
+            const std::vector<uint64_t>& cands;
+            int64_t estimate(uint64_t k) const { return ref.estimate(k); }
+            std::vector<IndexedMinHeap::Entry> top_k(size_t k) const {
+                std::vector<IndexedMinHeap::Entry> ranked;
+                ranked.reserve(cands.size());
+                for (uint64_t key : cands) ranked.push_back({key, ref.estimate(key)});
+                std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+                    int64_t va = std::llabs(a.count);
+                    int64_t vb = std::llabs(b.count);
+                    if (va != vb) return va > vb;
+                    return a.key < b.key;
+                });
+                if (ranked.size() > k) ranked.resize(k);
+                return ranked;
+            }
+        } wrap{cs2, cand};
+        evaluate_errors_and_ks(wrap, exact_diff_sorted, cfg.ks, true, r);
         results.push_back({"cs", r});
     }
 
@@ -498,6 +524,11 @@ int run_max_change_mode(const Config& cfg) {
         auto t0 = std::chrono::steady_clock::now();
         for (uint64_t k : s1) tf1.update(k, 1);
         for (uint64_t k : s2) tf2.update(k, 1);
+        std::unordered_set<uint64_t> cand_set;
+        for (uint64_t k : tf1.candidate_keys()) cand_set.insert(k);
+        for (uint64_t k : tf2.candidate_keys()) cand_set.insert(k);
+        std::vector<uint64_t> cand(cand_set.begin(), cand_set.end());
+        size_t pre_flush_mem = tf2.memory_bytes();
         tf1.flush();
         tf2.flush();
         tf2.subtract_flushed(tf1);
@@ -505,16 +536,29 @@ int run_max_change_mode(const Config& cfg) {
         double elapsed = std::chrono::duration<double>(t1 - t0).count();
 
         AlgResult r;
-        r.memory_bytes = tf2.memory_bytes();
+        r.memory_bytes = pre_flush_mem;
         r.b = tf2.sketch_b();
         r.cache_cap = tf2.cache_cap();
         r.evictions = tf1.evictions() + tf2.evictions();
         r.mops = (elapsed > 0.0) ? (static_cast<double>(full.size()) / elapsed / 1e6) : 0.0;
         struct FlushedWrap {
             const TFHotCS& ref;
+            const std::vector<uint64_t>& cands;
             int64_t estimate(uint64_t k) const { return ref.sketch_estimate(k); }
-            std::vector<IndexedMinHeap::Entry> top_k(size_t) const { return {}; }
-        } wrap{tf2};
+            std::vector<IndexedMinHeap::Entry> top_k(size_t k) const {
+                std::vector<IndexedMinHeap::Entry> ranked;
+                ranked.reserve(cands.size());
+                for (uint64_t key : cands) ranked.push_back({key, ref.sketch_estimate(key)});
+                std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+                    int64_t va = std::llabs(a.count);
+                    int64_t vb = std::llabs(b.count);
+                    if (va != vb) return va > vb;
+                    return a.key < b.key;
+                });
+                if (ranked.size() > k) ranked.resize(k);
+                return ranked;
+            }
+        } wrap{tf2, cand};
         evaluate_errors_and_ks(wrap, exact_diff_sorted, cfg.ks, true, r);
         results.push_back({"tfhot_flushed", r});
     }
@@ -541,7 +585,7 @@ int run_max_change_mode(const Config& cfg) {
         struct SDWrap {
             const TFHotCS::SparseDenseDiff& ref;
             int64_t estimate(uint64_t k) const { return ref.estimate(k); }
-            std::vector<IndexedMinHeap::Entry> top_k(size_t) const { return {}; }
+            std::vector<IndexedMinHeap::Entry> top_k(size_t k) const { return ref.top_k_abs(k); }
         } wrap{diff};
         evaluate_errors_and_ks(wrap, exact_diff_sorted, cfg.ks, true, r);
         results.push_back({"tfhot_sparse_dense", r});
@@ -609,8 +653,7 @@ int main(int argc, char** argv) {
     size_t max_k = *std::max_element(cfg.ks.begin(), cfg.ks.end());
     uint32_t heap_k = static_cast<uint32_t>(max_k);
 
-    uint32_t b_cs = static_cast<uint32_t>(
-        std::max<size_t>(1, cfg.mem_bytes / (static_cast<size_t>(cfg.t) * sizeof(int32_t))));
+    uint32_t b_cs = CountSketch::compute_b_from_budget(cfg.t, cfg.mem_bytes, heap_k);
 
     double res_f2_k64 = 0.0;
     for (size_t i = 64; i < exact_sorted.size(); ++i) {
@@ -629,7 +672,7 @@ int main(int argc, char** argv) {
     if (run_cs) {
         CountSketch cs(cfg.t, b_cs, heap_k, cfg.seed + 101);
         results.push_back({"cs", run_and_evaluate(cs, stream, exact_sorted, cfg.ks,
-                                                  cs.table_memory_bytes(), b_cs, 0)});
+                                                  cs.memory_bytes(), b_cs, 0)});
     }
     if (run_hot) {
         HotCacheCountSketch hcs(cfg.t, cfg.mem_bytes, cfg.cache_ratio, heap_k,

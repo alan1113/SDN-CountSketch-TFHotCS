@@ -35,7 +35,7 @@ LABELS = {
     "cs": "Pure Count-Sketch",
     "sampling": "Concise Sampling",
     "hot_cs": "Pure LRU Hot-Cache (32B)",
-    "fhot_cs": "Filtered Hot-Cache (32B)",
+    "fhot_cs": "Filtered Hot-Cache (24B)",
     "tfhot_cs": "TFHot-CS (24B, c=1.0)",
     "tfhot_flushed": "TFHot-CS (Naive Flush)",
     "tfhot_sparse_dense": "TFHot-CS (Sparse-Dense)",
@@ -337,31 +337,36 @@ def plot_fig7_turnstile_and_maxchange() -> None:
         s = tdf[tdf["alg"] == alg].sort_values("mem_kb")
         ax1.plot(s["mem_kb"], s["recall_k64"], marker=mk, lw=2.2, color=col, label=lbl)
     ax1.set_xscale("log", base=2)
-    ax1.set_ylim(0.70, 1.03)
+    ax1.set_ylim(0.60, 1.03)
     ax1.set_xlabel("Memory Budget (KB)")
     ax1.set_ylabel(r"Top-64 $|n_q|$ Recall")
     ax1.set_title("Turnstile Stream (+/- & Ephemeral HH)")
     ax1.legend(loc="lower right")
 
     for ax, mdf, title in [
-        (ax2, m5, "MAWI 5-Tuple Max-Change (2.5M vs 2.5M)"),
-        (ax3, ms, "MAWI Src-IP Max-Change (2.5M vs 2.5M)"),
+        (ax2, m5, "MAWI 5-Tuple Max-Change (1-Pass vs 2-Pass)"),
+        (ax3, ms, "MAWI Src-IP Max-Change (1-Pass vs 2-Pass)"),
     ]:
         mdf["mem_kb"] = mdf["mem_bytes_budget"] / 1024.0
-        for alg, col, mk, ls in [
-            ("cs", COLORS["cs"], "o", "-"),
-            ("tfhot_flushed", COLORS["tfhot_flushed"], "s", "--"),
-            ("tfhot_sparse_dense", COLORS["tfhot_sparse_dense"], "D", "-"),
-        ]:
-            s = mdf[mdf["alg"] == alg].sort_values("mem_kb")
-            ax.plot(s["mem_kb"], s["recall_k64"], marker=mk, ls=ls, lw=2.2,
-                    color=col, label=LABELS[alg])
+        s_sd = mdf[mdf["alg"] == "tfhot_sparse_dense"].sort_values("mem_kb")
+        s_cs = mdf[mdf["alg"] == "cs"].sort_values("mem_kb")
+        s_fl = mdf[mdf["alg"] == "tfhot_flushed"].sort_values("mem_kb")
+
+        ax.plot(s_sd["mem_kb"], s_sd["recall_k64"], marker="D", ls="-", lw=2.3,
+                color=COLORS["tfhot_sparse_dense"], label="TFHot-CS Sparse-Dense (1-Pass SDN)")
+        ax.plot(s_cs["mem_kb"], s_cs["recall_k64"], marker="o", ls="-", lw=2.1,
+                color=COLORS["cs"], label="Pure CS (1-Pass Heap Union)")
+        ax.plot(s_cs["mem_kb"], s_cs["pass2_recall_k64"], marker="o", ls=":", lw=1.8,
+                color="#5da5da", label="Pure CS (2-Pass Replay)")
+        ax.plot(s_fl["mem_kb"], s_fl["pass2_recall_k64"], marker="s", ls="--", lw=1.8,
+                color=COLORS["tfhot_flushed"], label="TFHot-CS Naive Flush (2-Pass)")
+
         ax.set_xscale("log", base=2)
         ax.set_ylim(0.15, 1.04)
         ax.set_xlabel("Memory Budget Per Window (KB)")
         ax.set_ylabel("Top-64 Heavy Changers Recall")
         ax.set_title(title)
-        ax.legend(loc="lower right", fontsize=8.3)
+        ax.legend(loc="lower right", fontsize=7.9)
 
     fig.tight_layout()
     fig.savefig("figures/fig7_turnstile_and_maxchange.png", bbox_inches="tight")

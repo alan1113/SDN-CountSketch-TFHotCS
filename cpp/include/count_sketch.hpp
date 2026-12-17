@@ -104,8 +104,19 @@ public:
         }
     }
 
+    static uint32_t compute_b_from_budget(uint32_t t, size_t total_mem_bytes, uint32_t heap_k) {
+        size_t heap_bytes = static_cast<size_t>(heap_k) * IndexedMinHeap::BYTES_PER_ENTRY;
+        size_t rem = (total_mem_bytes > heap_bytes) ? (total_mem_bytes - heap_bytes) : 0;
+        size_t b = rem / (static_cast<size_t>(t) * sizeof(int32_t));
+        return static_cast<uint32_t>(std::max<size_t>(1, b));
+    }
+
     size_t table_memory_bytes() const {
         return table_.size() * sizeof(int32_t);
+    }
+
+    size_t memory_bytes() const {
+        return table_memory_bytes() + heap_.memory_bytes();
     }
 
     std::vector<IndexedMinHeap::Entry> top_k(size_t k) const {

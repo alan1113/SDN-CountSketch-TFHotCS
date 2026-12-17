@@ -56,9 +56,8 @@ void test_count_sketch_exact_no_collision() {
 }
 
 void test_hot_cache_writeback_conservation() {
-    // 2 cache entries (64 bytes), huge backend sketch so zero collisions
-    // 32 bytes/entry * 2 + 5 * 10007 * 4 = 64 + 200140 = 200204
-    const size_t total_mem = 64 + 5 * 10007 * 4;
+    // 2 cache entries (64 bytes) + heap_k=10 (240 bytes) + huge backend sketch
+    const size_t total_mem = 64 + 10 * IndexedMinHeap::BYTES_PER_ENTRY + 5 * 10007 * 4;
     const double ratio = 65.0 / static_cast<double>(total_mem);
     HotCacheCountSketch hcs(5, total_mem, ratio, 10, 99, true);
     assert(hcs.cache_cap() == 2);
@@ -89,15 +88,26 @@ void test_hot_cache_writeback_conservation() {
 
 void test_strict_memory_equality() {
     const uint32_t t = 5;
+    const uint32_t heap_k = 128;
     for (size_t mem : {8192ULL, 16384ULL, 32768ULL, 65536ULL, 131072ULL}) {
-        uint32_t b_cs = static_cast<uint32_t>(mem / (t * sizeof(int32_t)));
-        CountSketch cs(t, b_cs, 64, 1);
+        uint32_t b_cs = CountSketch::compute_b_from_budget(t, mem, heap_k);
+        CountSketch cs(t, b_cs, heap_k, 1);
+        ConciseSampling rs(mem, 1);
+        assert(cs.memory_bytes() <= mem);
+        assert(rs.memory_bytes() <= mem);
+        assert(std::abs(static_cast<long>(cs.memory_bytes()) -
+                        static_cast<long>(rs.memory_bytes())) <= 32);
+
         for (double alpha : {0.05, 0.10, 0.15, 0.20, 0.30}) {
-            HotCacheCountSketch hcs(t, mem, alpha, 64, 1, true);
-            long diff = std::abs(static_cast<long>(cs.table_memory_bytes()) -
-                                 static_cast<long>(hcs.memory_bytes()));
-            assert(diff <= static_cast<long>(t * sizeof(int32_t)));
-            assert(hcs.memory_bytes() <= mem);
+            HotCacheCountSketch hcs(t, mem, alpha, heap_k, 1, true);
+            FilteredHotCacheCountSketch fhcs(t, mem, alpha, heap_k, 1, true);
+            TFHotCS tf(t, mem, alpha, heap_k, 1, 1.0, 1.0, true);
+            for (size_t used : {hcs.memory_bytes(), fhcs.memory_bytes(), tf.memory_bytes()}) {
+                assert(used <= mem);
+                long diff = std::abs(static_cast<long>(cs.memory_bytes()) -
+                                     static_cast<long>(used));
+                assert(diff <= 32);
+            }
         }
     }
     std::cout << "[PASS] test_strict_memory_equality\n";
@@ -122,8 +132,8 @@ void test_turnstile_subtraction() {
 }
 
 void test_filtered_hot_cache_conservation() {
-    const size_t total_mem = 64 + 5 * 10007 * 4;
-    const double ratio = 65.0 / static_cast<double>(total_mem);
+    const size_t total_mem = 48 + 10 * IndexedMinHeap::BYTES_PER_ENTRY + 5 * 10007 * 4;
+    const double ratio = 50.0 / static_cast<double>(total_mem);
     FilteredHotCacheCountSketch fhcs(5, total_mem, ratio, 10, 99, true);
     assert(fhcs.cache_cap() == 2);
 
@@ -149,16 +159,16 @@ void test_filtered_hot_cache_conservation() {
     assert(top2[0].key == 2 && top2[1].key == 3);
 
     // Strict memory equality check
-    CountSketch cs(5, static_cast<uint32_t>(total_mem / 20), 10, 99);
-    long diff = std::abs(static_cast<long>(cs.table_memory_bytes()) -
+    CountSketch cs(5, CountSketch::compute_b_from_budget(5, total_mem, 10), 10, 99);
+    long diff = std::abs(static_cast<long>(cs.memory_bytes()) -
                          static_cast<long>(fhcs.memory_bytes()));
-    assert(diff <= 20);
+    assert(diff <= 32);
     std::cout << "[PASS] test_filtered_hot_cache_conservation\n";
 }
 
 void test_tfhot_turnstile_conservation() {
     const uint32_t t = 5;
-    const size_t total_mem = 24 * 3 + 40 + 5 * 10007 * 4;
+    const size_t total_mem = 24 * 3 + 40 + 10 * IndexedMinHeap::BYTES_PER_ENTRY + 5 * 10007 * 4;
     const double ratio = 75.0 / static_cast<double>(total_mem);
     TFHotCS tf(t, total_mem, ratio, 10, 123, 1.0, 0.5, true);
     assert(tf.cache_cap() == 3);
@@ -219,7 +229,7 @@ void test_tfhot_max_change_sparse_dense_and_flush() {
         }
     }
 
-    // Sparse-Dense No-Flush Diff
+    // Sparse-Dense No-Flush Diff (including true 1-Pass candidate Top-k)
     auto sd = TFHotCS::diff_sparse_dense(s2_b, s1_b);
     assert(sd.estimate(10) == 150);
     assert(sd.estimate(20) == -180);
@@ -228,6 +238,11 @@ void test_tfhot_max_change_sparse_dense_and_flush() {
     assert(sd.estimate(50) == -190);
     assert(sd.estimate(60) == -80);
     assert(sd.estimate(70) == 90);
+    auto sd_top3 = sd.top_k_abs(3);
+    assert(sd_top3.size() == 3);
+    assert(sd_top3[0].key == 40 && sd_top3[0].count == 390);
+    assert(sd_top3[1].key == 50 && sd_top3[1].count == -190);
+    assert(sd_top3[2].key == 20 && sd_top3[2].count == -180);
 
     // Flushed Diff
     s1_a.flush();
@@ -241,19 +256,6 @@ void test_tfhot_max_change_sparse_dense_and_flush() {
 }
 
 void test_tfhot_memory_and_row_sq_sum() {
-    const uint32_t t = 5;
-    for (size_t mem : {8192ULL, 16384ULL, 32768ULL, 65536ULL}) {
-        uint32_t b_cs = static_cast<uint32_t>(mem / (t * sizeof(int32_t)));
-        CountSketch cs(t, b_cs, 64, 1);
-        for (double alpha : {0.05, 0.10, 0.15, 0.20}) {
-            TFHotCS tf(t, mem, alpha, 64, 1, 1.0, 1.0, true);
-            assert(tf.memory_bytes() <= mem);
-            long diff = std::abs(static_cast<long>(cs.table_memory_bytes()) -
-                                 static_cast<long>(tf.memory_bytes()));
-            assert(diff <= static_cast<long>(t * sizeof(int32_t)));
-        }
-    }
-
     // Verify exact row_sq_sum_ maintenance across mixed +/- updates & write-backs
     TFHotCS tf(5, 8192, 0.20, 64, 55, 1.0, 0.5, true);
     for (uint64_t i = 1; i <= 5000; ++i) {

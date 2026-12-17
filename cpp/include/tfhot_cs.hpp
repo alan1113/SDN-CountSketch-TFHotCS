@@ -1,5 +1,6 @@
 #pragma once
 
+#include "flat_index.hpp"
 #include "hash.hpp"
 #include "min_heap.hpp"
 
@@ -23,7 +24,9 @@ namespace sketch {
  * 1. Turnstile-safe signed write-back & abs(|total_est|)-ordered Indexed Min-Heap.
  * 2. Zero-overhead AMS F2 online noise std-dev (sigma_hat) via per-row sq sums.
  * 3. Bounded hysteresis admission: |est_q| > alpha * |v| + c * min(|v|, sigma_hat).
- * 4. Exact Sparse-Dense linear decomposition for Flush-free Max-Change (S2 - S1).
+ * 4. Exact Sparse-Dense linear decomposition for Flush-free 1-Pass & 2-Pass Max-Change.
+ *
+ * Exact footprint: cache_cap * 24B + t * 8B + backup_heap (if cap < k) + table (t * b * 4B).
  */
 class TFHotCS {
 public:
@@ -34,8 +37,43 @@ public:
     };
     static_assert(sizeof(Entry) == 16, "Entry must be 16 bytes for exact accounting");
 
-    // 16B Entry + 2 * 4B open-addressing heap index slot = 24 bytes/entry
-    static constexpr size_t BYTES_PER_ENTRY = sizeof(Entry) + 2 * sizeof(int32_t);
+    static constexpr size_t BYTES_PER_ENTRY = sizeof(Entry) + FlatIndex::BYTES_PER_ENTRY; // 24 bytes
+
+    struct Layout {
+        size_t cache_cap;
+        uint32_t backup_k;
+        uint32_t sketch_b;
+    };
+
+    static Layout compute_layout(uint32_t t, size_t total_mem_bytes, double cache_ratio, uint32_t heap_k) {
+        size_t sq_bytes = static_cast<size_t>(t) * sizeof(int64_t);
+        size_t min_table = static_cast<size_t>(t) * sizeof(int32_t);
+        size_t usable_no_heap = (total_mem_bytes > sq_bytes + min_table) ? (total_mem_bytes - sq_bytes) : 0;
+        size_t desired = (cache_ratio > 0.0 && usable_no_heap > 0)
+                             ? static_cast<size_t>(std::floor(static_cast<double>(usable_no_heap) * cache_ratio))
+                             : 0;
+        size_t max_no_heap = (total_mem_bytes > sq_bytes + min_table)
+                                 ? (total_mem_bytes - sq_bytes - min_table)
+                                 : 0;
+        size_t cap_no_heap = std::min(desired, max_no_heap) / BYTES_PER_ENTRY;
+
+        if (cap_no_heap >= heap_k && heap_k > 0) {
+            size_t reserved = cap_no_heap * BYTES_PER_ENTRY + sq_bytes;
+            size_t rem = (total_mem_bytes > reserved) ? (total_mem_bytes - reserved) : 0;
+            uint32_t b = static_cast<uint32_t>(std::max<size_t>(1, rem / (static_cast<size_t>(t) * sizeof(int32_t))));
+            return {cap_no_heap, 0, b};
+        }
+
+        size_t heap_bytes = static_cast<size_t>(heap_k) * IndexedMinHeap::BYTES_PER_ENTRY;
+        size_t max_with_heap = (total_mem_bytes > sq_bytes + heap_bytes + min_table)
+                                   ? (total_mem_bytes - sq_bytes - heap_bytes - min_table)
+                                   : 0;
+        size_t cap = std::min(desired, max_with_heap) / BYTES_PER_ENTRY;
+        size_t reserved = cap * BYTES_PER_ENTRY + sq_bytes + heap_bytes;
+        size_t rem = (total_mem_bytes > reserved) ? (total_mem_bytes - reserved) : 0;
+        uint32_t b = static_cast<uint32_t>(std::max<size_t>(1, rem / (static_cast<size_t>(t) * sizeof(int32_t))));
+        return {cap, heap_k, b};
+    }
 
     struct SparseDenseDiff {
         uint32_t t = 0;
@@ -43,6 +81,7 @@ public:
         std::vector<PairwiseHash> hashes;
         std::vector<int32_t> diff_table;
         std::unordered_map<uint64_t, int64_t> cache_delta;
+        std::vector<uint64_t> candidates;
 
         int64_t estimate(uint64_t key) const {
             int64_t sketch_est = sketch_estimate(key);
@@ -71,6 +110,27 @@ public:
             }
             return median_buf(buf.data(), t);
         }
+
+        /**
+         * @brief True 1-Pass SDN-deployable Top-k Heavy Changers using ONLY in-memory candidates.
+         */
+        std::vector<IndexedMinHeap::Entry> top_k_abs(size_t k) const {
+            std::vector<IndexedMinHeap::Entry> ranked;
+            ranked.reserve(candidates.size());
+            for (uint64_t key : candidates) {
+                ranked.push_back({key, estimate(key)});
+            }
+            std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+                int64_t va = std::llabs(a.count);
+                int64_t vb = std::llabs(b.count);
+                if (va != vb) return va > vb;
+                return a.key < b.key;
+            });
+            if (ranked.size() > k) {
+                ranked.resize(k);
+            }
+            return ranked;
+        }
     };
 
     TFHotCS(uint32_t t,
@@ -81,34 +141,12 @@ public:
             double alpha_mult = 1.0,
             double c_noise = 1.0,
             bool unbiased_sum_query = true)
-        : t_(t),
-          alpha_mult_(alpha_mult),
-          c_noise_(c_noise),
-          unbiased_sum_query_(unbiased_sum_query),
-          cache_cap_(compute_cache_cap(total_mem_bytes, cache_ratio, t)),
-          used_cache_bytes_(cache_cap_ * BYTES_PER_ENTRY),
-          sq_sum_bytes_(static_cast<size_t>(t) * sizeof(int64_t)),
-          b_(compute_sketch_b(t, total_mem_bytes, used_cache_bytes_ + sq_sum_bytes_)),
-          table_(static_cast<size_t>(t) * b_, 0),
-          row_sq_sum_(t, 0),
-          backup_heap_(cache_cap_ < heap_k ? heap_k : 0) {
-        if (t_ == 0 || b_ == 0) {
-            throw std::invalid_argument("TFHotCS t and b must be positive");
-        }
-        hashes_.reserve(t_);
-        for (uint32_t i = 0; i < t_; ++i) {
-            uint64_t z = seed + 0x9e3779b97f4a7c15ULL * (static_cast<uint64_t>(i) + 1ULL);
-            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-            z = z ^ (z >> 31);
-            hashes_.emplace_back(z);
-        }
-        if (cache_cap_ > 0) {
-            heap_.reserve(cache_cap_);
-            pos_size_ = 2 * cache_cap_;
-            pos_.assign(pos_size_, -1);
-        }
-    }
+        : TFHotCS(t,
+                  compute_layout(t, total_mem_bytes, cache_ratio, heap_k),
+                  seed,
+                  alpha_mult,
+                  c_noise,
+                  unbiased_sum_query) {}
 
     inline void update(uint64_t key, int32_t delta = 1) {
         if (cache_cap_ == 0) {
@@ -119,7 +157,7 @@ public:
             return;
         }
 
-        int32_t heap_idx = find_heap_idx(key);
+        int32_t heap_idx = pos_.find_value(key, heap_.data());
         if (heap_idx >= 0) {
             size_t idx = static_cast<size_t>(heap_idx);
             int64_t old_abs = std::llabs(static_cast<int64_t>(heap_[idx].total_est));
@@ -137,7 +175,7 @@ public:
         if (heap_.size() < cache_cap_) {
             size_t idx = heap_.size();
             heap_.push_back({key, delta, delta});
-            insert_pos(key, static_cast<int32_t>(idx));
+            pos_.insert(key, static_cast<int32_t>(idx));
             sift_up(idx);
             return;
         }
@@ -154,7 +192,7 @@ public:
             uint64_t victim_key = heap_[0].key;
             int32_t victim_cnt = heap_[0].cache_cnt;
 
-            erase_pos(victim_key);
+            pos_.erase(victim_key, heap_.data());
             if (victim_cnt != 0) {
                 sketch_add_only(victim_key, victim_cnt);
             }
@@ -164,7 +202,7 @@ public:
             }
 
             heap_[0] = {key, 0, clamp_i32(est_q)};
-            insert_pos(key, 0);
+            pos_.insert(key, 0);
             sift_down(0);
         } else if (backup_heap_.capacity() > 0) {
             int64_t abs_i = std::llabs(est_q);
@@ -177,7 +215,7 @@ public:
 
     int64_t estimate(uint64_t key) const {
         if (cache_cap_ > 0) {
-            int32_t heap_idx = find_heap_idx(key);
+            int32_t heap_idx = pos_.find_value(key, heap_.data());
             if (heap_idx >= 0) {
                 const Entry& e = heap_[heap_idx];
                 if (unbiased_sum_query_) {
@@ -208,6 +246,18 @@ public:
         return median_buf(buf.data(), t_);
     }
 
+    std::vector<uint64_t> candidate_keys() const {
+        std::unordered_set<uint64_t> uniq;
+        uniq.reserve(heap_.size() + backup_heap_.size());
+        for (const auto& e : heap_) {
+            uniq.insert(e.key);
+        }
+        for (const auto& e : backup_heap_.entries()) {
+            uniq.insert(e.key);
+        }
+        return std::vector<uint64_t>(uniq.begin(), uniq.end());
+    }
+
     std::vector<IndexedMinHeap::Entry> top_k(size_t k) const {
         return top_k_impl(k, false);
     }
@@ -223,9 +273,7 @@ public:
             }
         }
         heap_.clear();
-        if (!pos_.empty()) {
-            std::fill(pos_.begin(), pos_.end(), -1);
-        }
+        pos_.clear();
     }
 
     void subtract_flushed(const TFHotCS& other) {
@@ -250,17 +298,31 @@ public:
         for (size_t i = 0; i < s2.table_.size(); ++i) {
             d.diff_table[i] = s2.table_[i] - s1.table_[i];
         }
+
+        std::unordered_set<uint64_t> cand_set;
+        cand_set.reserve(s2.heap_.size() + s1.heap_.size() +
+                         s2.backup_heap_.size() + s1.backup_heap_.size());
         d.cache_delta.reserve(s2.heap_.size() + s1.heap_.size());
+
         for (const auto& e : s2.heap_) {
+            cand_set.insert(e.key);
             if (e.cache_cnt != 0) {
                 d.cache_delta[e.key] += static_cast<int64_t>(e.cache_cnt);
             }
         }
         for (const auto& e : s1.heap_) {
+            cand_set.insert(e.key);
             if (e.cache_cnt != 0) {
                 d.cache_delta[e.key] -= static_cast<int64_t>(e.cache_cnt);
             }
         }
+        for (const auto& e : s2.backup_heap_.entries()) {
+            cand_set.insert(e.key);
+        }
+        for (const auto& e : s1.backup_heap_.entries()) {
+            cand_set.insert(e.key);
+        }
+        d.candidates.assign(cand_set.begin(), cand_set.end());
         return d;
     }
 
@@ -291,7 +353,8 @@ public:
     }
 
     size_t memory_bytes() const {
-        return used_cache_bytes_ + sq_sum_bytes_ + table_.size() * sizeof(int32_t);
+        return used_cache_bytes_ + sq_sum_bytes_ + backup_heap_.memory_bytes() +
+               table_.size() * sizeof(int32_t);
     }
 
     size_t cache_cap() const { return cache_cap_; }
@@ -316,40 +379,48 @@ private:
     std::vector<PairwiseHash> hashes_;
     std::vector<int64_t> row_sq_sum_;
     std::vector<Entry> heap_;
-    std::vector<int32_t> pos_;
-    size_t pos_size_ = 0;
+    FlatIndex pos_;
     IndexedMinHeap backup_heap_;
     uint64_t evictions_ = 0;
 
-    static size_t compute_cache_cap(size_t total_mem_bytes, double cache_ratio, uint32_t t) {
-        if (cache_ratio <= 0.0) return 0;
-        size_t sq_bytes = static_cast<size_t>(t) * sizeof(int64_t);
-        size_t usable = (total_mem_bytes > sq_bytes + static_cast<size_t>(t) * sizeof(int32_t))
-                            ? (total_mem_bytes - sq_bytes)
-                            : total_mem_bytes;
-        double budget = static_cast<double>(usable) * cache_ratio;
-        return static_cast<size_t>(std::floor(budget)) / BYTES_PER_ENTRY;
-    }
-
-    static uint32_t compute_sketch_b(uint32_t t, size_t total_mem_bytes, size_t reserved_bytes) {
-        size_t rem = (total_mem_bytes > reserved_bytes) ? (total_mem_bytes - reserved_bytes) : 0;
-        size_t b = rem / (static_cast<size_t>(t) * sizeof(int32_t));
-        return static_cast<uint32_t>(std::max<size_t>(1, b));
+    TFHotCS(uint32_t t,
+            Layout layout,
+            uint64_t seed,
+            double alpha_mult,
+            double c_noise,
+            bool unbiased_sum_query)
+        : t_(t),
+          alpha_mult_(alpha_mult),
+          c_noise_(c_noise),
+          unbiased_sum_query_(unbiased_sum_query),
+          cache_cap_(layout.cache_cap),
+          used_cache_bytes_(layout.cache_cap * BYTES_PER_ENTRY),
+          sq_sum_bytes_(static_cast<size_t>(t) * sizeof(int64_t)),
+          b_(layout.sketch_b),
+          table_(static_cast<size_t>(t) * b_, 0),
+          row_sq_sum_(t, 0),
+          pos_(layout.cache_cap),
+          backup_heap_(layout.backup_k) {
+        if (t_ == 0 || b_ == 0) {
+            throw std::invalid_argument("TFHotCS t and b must be positive");
+        }
+        hashes_.reserve(t_);
+        for (uint32_t i = 0; i < t_; ++i) {
+            uint64_t z = seed + 0x9e3779b97f4a7c15ULL * (static_cast<uint64_t>(i) + 1ULL);
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            z = z ^ (z >> 31);
+            hashes_.emplace_back(z);
+        }
+        if (cache_cap_ > 0) {
+            heap_.reserve(cache_cap_);
+        }
     }
 
     static inline int32_t clamp_i32(int64_t v) {
         if (v > std::numeric_limits<int32_t>::max()) return std::numeric_limits<int32_t>::max();
         if (v < std::numeric_limits<int32_t>::min()) return std::numeric_limits<int32_t>::min();
         return static_cast<int32_t>(v);
-    }
-
-    static inline size_t mix64(uint64_t x) {
-        x ^= x >> 33;
-        x *= 0xff51afd7ed558ccdULL;
-        x ^= x >> 33;
-        x *= 0xc4ceb9fe1a85ec53ULL;
-        x ^= x >> 33;
-        return static_cast<size_t>(x);
     }
 
     inline void sketch_add_only(uint64_t key, int32_t delta) {
@@ -407,58 +478,12 @@ private:
         }
     }
 
-    inline int32_t find_pos_slot(uint64_t key) const {
-        size_t p = mix64(key) % pos_size_;
-        while (true) {
-            int32_t h_idx = pos_[p];
-            if (h_idx < 0) return -1;
-            if (heap_[h_idx].key == key) return static_cast<int32_t>(p);
-            p = (p + 1 == pos_size_) ? 0 : p + 1;
-        }
-    }
-
-    inline int32_t find_heap_idx(uint64_t key) const {
-        int32_t slot = find_pos_slot(key);
-        return (slot >= 0) ? pos_[slot] : -1;
-    }
-
-    inline void insert_pos(uint64_t key, int32_t heap_idx) {
-        size_t p = mix64(key) % pos_size_;
-        while (pos_[p] >= 0) {
-            p = (p + 1 == pos_size_) ? 0 : p + 1;
-        }
-        pos_[p] = heap_idx;
-    }
-
-    inline void erase_pos(uint64_t key) {
-        size_t p = mix64(key) % pos_size_;
-        while (pos_[p] >= 0 && heap_[pos_[p]].key != key) {
-            p = (p + 1 == pos_size_) ? 0 : p + 1;
-        }
-        if (pos_[p] < 0) return;
-
-        size_t hole = p;
-        size_t curr = (hole + 1 == pos_size_) ? 0 : hole + 1;
-        while (pos_[curr] >= 0) {
-            size_t home = mix64(heap_[pos_[curr]].key) % pos_size_;
-            bool between = (hole <= curr)
-                               ? (home <= hole || home > curr)
-                               : (home <= hole && home > curr);
-            if (between) {
-                pos_[hole] = pos_[curr];
-                hole = curr;
-            }
-            curr = (curr + 1 == pos_size_) ? 0 : curr + 1;
-        }
-        pos_[hole] = -1;
-    }
-
     inline void swap_nodes(size_t i, size_t j) {
-        int32_t p_i = find_pos_slot(heap_[i].key);
-        int32_t p_j = find_pos_slot(heap_[j].key);
+        int32_t slot_i = pos_.find_slot(heap_[i].key, heap_.data());
+        int32_t slot_j = pos_.find_slot(heap_[j].key, heap_.data());
         std::swap(heap_[i], heap_[j]);
-        pos_[p_i] = static_cast<int32_t>(j);
-        pos_[p_j] = static_cast<int32_t>(i);
+        pos_.set_slot(slot_i, static_cast<int32_t>(j));
+        pos_.set_slot(slot_j, static_cast<int32_t>(i));
     }
 
     inline void sift_up(size_t idx) {

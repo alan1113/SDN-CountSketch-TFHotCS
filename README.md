@@ -17,13 +17,14 @@ This repository provides a C++20 + Python experimental framework that:
 ├── cpp/
 │   ├── include/
 │   │   ├── hash.hpp                 # 2-universal Mersenne prime (2^61-1) hash family
-│   │   ├── min_heap.hpp             # O(log k) Indexed Min-Heap
+│   │   ├── flat_index.hpp           # Flat open-addressing index (8B/entry, backward-shift delete)
+│   │   ├── min_heap.hpp             # Flat-array O(log k) Indexed Min-Heap (24B/entry)
 │   │   ├── exact_counter.hpp        # Exact ground truth & F2 oracle
-│   │   ├── count_sketch.hpp         # Pure Count-Sketch (ICALP 2002)
-│   │   ├── random_sampling.hpp      # Fixed-memory Concise Sampling [GM98]
+│   │   ├── count_sketch.hpp         # Pure Count-Sketch (ICALP 2002, heap budgeted)
+│   │   ├── random_sampling.hpp      # Flat-array Concise Sampling [GM98] (24B/entry)
 │   │   ├── hot_cache_cs.hpp         # Flat 32B/entry Pure LRU Hot-Cache + Write-Back
-│   │   ├── filtered_hot_cache_cs.hpp# 32B/entry Admission-Filtered Hot-Cache
-│   │   ├── tfhot_cs.hpp             # 24B/entry Noise-Aware Turnstile Filtered Hot-Cache
+│   │   ├── filtered_hot_cache_cs.hpp# Flat 24B/entry Admission-Filtered Hot-Cache (heap reuse)
+│   │   ├── tfhot_cs.hpp             # Flat 24B/entry Noise-Aware Turnstile Filtered Hot-Cache
 │   │   └── zipf_gen.hpp             # O(1) Vose Alias Method Zipfian generator
 │   ├── src/main.cpp                 # Unified benchmark CLI (build/bench)
 │   └── tests/test_sketches.cpp      # 9 unit tests (build/test_sketches)

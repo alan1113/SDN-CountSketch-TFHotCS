@@ -1,6 +1,7 @@
 #pragma once
 
 #include "count_sketch.hpp"
+#include "flat_index.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +14,7 @@ namespace sketch {
 
 /**
  * @brief Flat Intrusive LRU Hot-Cache + Write-Back + Count-Sketch under strict memory equality.
+ *        Total memory includes cache slots (24B), open-addressing index (8B), backend table, and heap.
  */
 class HotCacheCountSketch {
 public:
@@ -24,7 +26,29 @@ public:
     };
     static_assert(sizeof(Slot) == 24, "Slot must be 24 bytes for exact memory accounting");
 
-    static constexpr size_t BYTES_PER_ENTRY = sizeof(Slot) + 2 * sizeof(int32_t); // 32 bytes
+    static constexpr size_t BYTES_PER_ENTRY = sizeof(Slot) + FlatIndex::BYTES_PER_ENTRY; // 32 bytes
+
+    struct Layout {
+        size_t cache_cap;
+        uint32_t sketch_b;
+    };
+
+    static Layout compute_layout(uint32_t t, size_t total_mem_bytes, double cache_ratio, uint32_t heap_k) {
+        size_t min_table = static_cast<size_t>(t) * sizeof(int32_t);
+        size_t heap_bytes = static_cast<size_t>(heap_k) * IndexedMinHeap::BYTES_PER_ENTRY;
+        size_t max_cache = (total_mem_bytes > heap_bytes + min_table)
+                               ? (total_mem_bytes - heap_bytes - min_table)
+                               : 0;
+        size_t desired = (cache_ratio > 0.0)
+                             ? static_cast<size_t>(std::floor(static_cast<double>(total_mem_bytes) * cache_ratio))
+                             : 0;
+        size_t cap = std::min(desired, max_cache) / BYTES_PER_ENTRY;
+        size_t rem = (total_mem_bytes > cap * BYTES_PER_ENTRY + heap_bytes)
+                         ? (total_mem_bytes - cap * BYTES_PER_ENTRY - heap_bytes)
+                         : 0;
+        uint32_t b = static_cast<uint32_t>(std::max<size_t>(1, rem / (static_cast<size_t>(t) * sizeof(int32_t))));
+        return {cap, b};
+    }
 
     HotCacheCountSketch(uint32_t t,
                         size_t total_mem_bytes,
@@ -32,19 +56,11 @@ public:
                         uint32_t heap_k,
                         uint64_t seed,
                         bool unbiased_sum_query = true)
-        : unbiased_sum_query_(unbiased_sum_query),
-          cache_cap_(compute_cache_cap(total_mem_bytes, cache_ratio)),
-          used_cache_bytes_(cache_cap_ * BYTES_PER_ENTRY),
-          sketch_(t,
-                  compute_sketch_b(t, total_mem_bytes, used_cache_bytes_),
-                  heap_k,
-                  seed) {
-        if (cache_cap_ > 0) {
-            slots_.resize(cache_cap_);
-            index_size_ = 2 * cache_cap_;
-            index_.assign(index_size_, -1);
-        }
-    }
+        : HotCacheCountSketch(t,
+                              compute_layout(t, total_mem_bytes, cache_ratio, heap_k),
+                              heap_k,
+                              seed,
+                              unbiased_sum_query) {}
 
     inline void update(uint64_t key, int32_t delta = 1) {
         if (cache_cap_ == 0) {
@@ -52,7 +68,7 @@ public:
             return;
         }
 
-        int32_t slot_idx = find_slot(key);
+        int32_t slot_idx = index_.find_value(key, slots_.data());
         if (slot_idx >= 0) {
             slots_[slot_idx].count += delta;
             move_to_front(slot_idx);
@@ -63,7 +79,7 @@ public:
             int32_t new_idx = static_cast<int32_t>(size_);
             ++size_;
             slots_[new_idx] = {key, delta, -1, -1};
-            insert_index(key, new_idx);
+            index_.insert(key, new_idx);
             push_front(new_idx);
             return;
         }
@@ -73,14 +89,14 @@ public:
         uint64_t victim_key = slots_[victim_idx].key;
         int32_t victim_count = slots_[victim_idx].count;
 
-        erase_index(victim_key);
+        index_.erase(victim_key, slots_.data());
         sketch_.add_only(victim_key, victim_count);
         sketch_.update_heap_with_estimate(victim_key);
 
         // Reuse victim slot at MRU front for incoming key
         slots_[victim_idx].key = key;
         slots_[victim_idx].count = delta;
-        insert_index(key, victim_idx);
+        index_.insert(key, victim_idx);
         move_to_front(victim_idx);
     }
 
@@ -88,7 +104,7 @@ public:
         if (cache_cap_ == 0) {
             return sketch_.estimate(key);
         }
-        int32_t slot_idx = find_slot(key);
+        int32_t slot_idx = index_.find_value(key, slots_.data());
         if (slot_idx >= 0) {
             if (unbiased_sum_query_) {
                 return static_cast<int64_t>(slots_[slot_idx].count) + sketch_.estimate(key);
@@ -127,14 +143,16 @@ public:
     }
 
     size_t memory_bytes() const {
-        return used_cache_bytes_ + sketch_.table_memory_bytes();
+        return used_cache_bytes_ + sketch_.memory_bytes();
     }
 
     size_t cache_cap() const { return cache_cap_; }
     size_t cache_bytes() const { return used_cache_bytes_; }
     uint32_t sketch_b() const { return sketch_.b(); }
     uint32_t sketch_t() const { return sketch_.t(); }
-    bool is_in_cache(uint64_t key) const { return cache_cap_ > 0 && find_slot(key) >= 0; }
+    bool is_in_cache(uint64_t key) const {
+        return cache_cap_ > 0 && index_.find_value(key, slots_.data()) >= 0;
+    }
 
 private:
     bool unbiased_sum_query_;
@@ -143,74 +161,24 @@ private:
     CountSketch sketch_;
 
     std::vector<Slot> slots_;
-    std::vector<int32_t> index_;
-    size_t index_size_ = 0;
+    FlatIndex index_;
     size_t size_ = 0;
     int32_t head_ = -1;
     int32_t tail_ = -1;
 
-    static size_t compute_cache_cap(size_t total_mem_bytes, double cache_ratio) {
-        if (cache_ratio <= 0.0) return 0;
-        double budget = static_cast<double>(total_mem_bytes) * cache_ratio;
-        return static_cast<size_t>(std::floor(budget)) / BYTES_PER_ENTRY;
-    }
-
-    static uint32_t compute_sketch_b(uint32_t t, size_t total_mem_bytes, size_t used_cache_bytes) {
-        size_t rem = (total_mem_bytes > used_cache_bytes) ? (total_mem_bytes - used_cache_bytes) : 0;
-        size_t b = rem / (static_cast<size_t>(t) * sizeof(int32_t));
-        return static_cast<uint32_t>(std::max<size_t>(1, b));
-    }
-
-    static inline size_t mix64(uint64_t x) {
-        x ^= x >> 33;
-        x *= 0xff51afd7ed558ccdULL;
-        x ^= x >> 33;
-        x *= 0xc4ceb9fe1a85ec53ULL;
-        x ^= x >> 33;
-        return static_cast<size_t>(x);
-    }
-
-    inline int32_t find_slot(uint64_t key) const {
-        size_t pos = mix64(key) % index_size_;
-        while (true) {
-            int32_t idx = index_[pos];
-            if (idx < 0) return -1;
-            if (slots_[idx].key == key) return idx;
-            pos = (pos + 1 == index_size_) ? 0 : pos + 1;
+    HotCacheCountSketch(uint32_t t,
+                        Layout layout,
+                        uint32_t heap_k,
+                        uint64_t seed,
+                        bool unbiased_sum_query)
+        : unbiased_sum_query_(unbiased_sum_query),
+          cache_cap_(layout.cache_cap),
+          used_cache_bytes_(layout.cache_cap * BYTES_PER_ENTRY),
+          sketch_(t, layout.sketch_b, heap_k, seed),
+          index_(layout.cache_cap) {
+        if (cache_cap_ > 0) {
+            slots_.resize(cache_cap_);
         }
-    }
-
-    inline void insert_index(uint64_t key, int32_t slot_idx) {
-        size_t pos = mix64(key) % index_size_;
-        while (index_[pos] >= 0) {
-            pos = (pos + 1 == index_size_) ? 0 : pos + 1;
-        }
-        index_[pos] = slot_idx;
-    }
-
-    // Open-addressing backward-shift deletion to avoid tombstones
-    inline void erase_index(uint64_t key) {
-        size_t pos = mix64(key) % index_size_;
-        while (index_[pos] >= 0 && slots_[index_[pos]].key != key) {
-            pos = (pos + 1 == index_size_) ? 0 : pos + 1;
-        }
-        if (index_[pos] < 0) return;
-
-        size_t hole = pos;
-        size_t curr = (hole + 1 == index_size_) ? 0 : hole + 1;
-        while (index_[curr] >= 0) {
-            size_t home = mix64(slots_[index_[curr]].key) % index_size_;
-            // Check if curr should shift back into hole (cyclic distance)
-            bool between = (hole <= curr)
-                ? (home <= hole || home > curr)
-                : (home <= hole && home > curr);
-            if (between) {
-                index_[hole] = index_[curr];
-                hole = curr;
-            }
-            curr = (curr + 1 == index_size_) ? 0 : curr + 1;
-        }
-        index_[hole] = -1;
     }
 
     inline void push_front(int32_t idx) {

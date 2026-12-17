@@ -1,16 +1,17 @@
 #pragma once
 
+#include "flat_index.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <unordered_map>
-#include <utility>
 #include <vector>
 
 namespace sketch {
 
 /**
- * @brief Indexed Min-Heap maintaining up to k heavy-hitter candidates in O(log k).
+ * @brief Flat-array Indexed Min-Heap maintaining up to k heavy-hitter candidates in O(log k).
+ *        Exact footprint: capacity * 24 bytes (16B Entry + 8B FlatIndex).
  */
 class IndexedMinHeap {
 public:
@@ -18,22 +19,25 @@ public:
         uint64_t key;
         int64_t count;
     };
+    static_assert(sizeof(Entry) == 16, "IndexedMinHeap::Entry must be 16 bytes");
 
-    explicit IndexedMinHeap(size_t capacity = 0) : capacity_(capacity) {
+    static constexpr size_t BYTES_PER_ENTRY = sizeof(Entry) + FlatIndex::BYTES_PER_ENTRY; // 24 bytes
+
+    explicit IndexedMinHeap(size_t capacity = 0)
+        : capacity_(capacity), pos_(capacity) {
         if (capacity_ > 0) {
             heap_.reserve(capacity_);
-            pos_.reserve(capacity_ * 2);
         }
     }
 
     bool contains(uint64_t key) const {
-        return pos_.find(key) != pos_.end();
+        return pos_.find_value(key, heap_.data()) >= 0;
     }
 
     void increment(uint64_t key, int64_t delta = 1) {
-        auto it = pos_.find(key);
-        if (it == pos_.end()) return;
-        size_t idx = it->second;
+        int32_t raw_idx = pos_.find_value(key, heap_.data());
+        if (raw_idx < 0) return;
+        size_t idx = static_cast<size_t>(raw_idx);
         heap_[idx].count += delta;
         if (delta >= 0) {
             sift_down(idx);
@@ -47,9 +51,9 @@ public:
      */
     void update_or_insert(uint64_t key, int64_t est_count) {
         if (capacity_ == 0) return;
-        auto it = pos_.find(key);
-        if (it != pos_.end()) {
-            size_t idx = it->second;
+        int32_t raw_idx = pos_.find_value(key, heap_.data());
+        if (raw_idx >= 0) {
+            size_t idx = static_cast<size_t>(raw_idx);
             int64_t old = heap_[idx].count;
             heap_[idx].count = est_count;
             if (est_count >= old) {
@@ -62,12 +66,12 @@ public:
         if (heap_.size() < capacity_) {
             size_t idx = heap_.size();
             heap_.push_back({key, est_count});
-            pos_[key] = idx;
+            pos_.insert(key, static_cast<int32_t>(idx));
             sift_up(idx);
         } else if (est_count > heap_[0].count) {
-            pos_.erase(heap_[0].key);
+            pos_.erase(heap_[0].key, heap_.data());
             heap_[0] = {key, est_count};
-            pos_[key] = 0;
+            pos_.insert(key, 0);
             sift_down(0);
         }
     }
@@ -84,12 +88,12 @@ public:
         if (heap_.size() < capacity_) {
             size_t idx = heap_.size();
             heap_.push_back({key, est_count});
-            pos_[key] = idx;
+            pos_.insert(key, static_cast<int32_t>(idx));
             sift_up(idx);
         } else if (est_count > heap_[0].count) {
-            pos_.erase(heap_[0].key);
+            pos_.erase(heap_[0].key, heap_.data());
             heap_[0] = {key, est_count};
-            pos_[key] = 0;
+            pos_.insert(key, 0);
             sift_down(0);
         }
     }
@@ -103,6 +107,10 @@ public:
         return out;
     }
 
+    size_t memory_bytes() const {
+        return capacity_ * BYTES_PER_ENTRY;
+    }
+
     const std::vector<Entry>& entries() const { return heap_; }
     size_t capacity() const { return capacity_; }
     size_t size() const { return heap_.size(); }
@@ -110,12 +118,14 @@ public:
 private:
     size_t capacity_;
     std::vector<Entry> heap_;
-    std::unordered_map<uint64_t, size_t> pos_;
+    FlatIndex pos_;
 
     void swap_nodes(size_t i, size_t j) {
+        int32_t slot_i = pos_.find_slot(heap_[i].key, heap_.data());
+        int32_t slot_j = pos_.find_slot(heap_[j].key, heap_.data());
         std::swap(heap_[i], heap_[j]);
-        pos_[heap_[i].key] = i;
-        pos_[heap_[j].key] = j;
+        pos_.set_slot(slot_i, static_cast<int32_t>(j));
+        pos_.set_slot(slot_j, static_cast<int32_t>(i));
     }
 
     void sift_up(size_t idx) {

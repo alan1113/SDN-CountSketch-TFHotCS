@@ -1,24 +1,22 @@
 #pragma once
 
 #include "count_sketch.hpp"
+#include "flat_index.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace sketch {
 
 /**
- * @brief Frequency-aware Admission-Filtered Hot-Cache + Write-Back + Count-Sketch
+ * @brief Flat-array Frequency-aware Admission-Filtered Hot-Cache + Write-Back + Count-Sketch
  *        under strictly equal total memory budget.
  *
- * Cold items update the backend Count-Sketch directly without evicting hot items.
- * An item enters the Hot-Cache only if its Count-Sketch estimate exceeds the
- * minimum total_est currently in the Hot-Cache.
+ * Exact footprint: cache_cap * 24B (16B Entry + 8B FlatIndex) + backend table + backup heap (if cap < k).
  */
 class FilteredHotCacheCountSketch {
 public:
@@ -27,8 +25,43 @@ public:
         int32_t cache_cnt;
         int32_t total_est;
     };
+    static_assert(sizeof(Entry) == 16, "FilteredHotCacheCountSketch::Entry must be 16 bytes");
 
-    static constexpr size_t BYTES_PER_ENTRY = 32; // 16B Entry + 16B heap/index metadata
+    static constexpr size_t BYTES_PER_ENTRY = sizeof(Entry) + FlatIndex::BYTES_PER_ENTRY; // 24 bytes
+
+    struct Layout {
+        size_t cache_cap;
+        uint32_t backup_k;
+        uint32_t sketch_b;
+    };
+
+    static Layout compute_layout(uint32_t t, size_t total_mem_bytes, double cache_ratio, uint32_t heap_k) {
+        size_t min_table = static_cast<size_t>(t) * sizeof(int32_t);
+        size_t desired_bytes = (cache_ratio > 0.0)
+                                   ? static_cast<size_t>(std::floor(static_cast<double>(total_mem_bytes) * cache_ratio))
+                                   : 0;
+        size_t max_no_heap = (total_mem_bytes > min_table) ? (total_mem_bytes - min_table) : 0;
+        size_t cap_no_heap = std::min(desired_bytes, max_no_heap) / BYTES_PER_ENTRY;
+
+        if (cap_no_heap >= heap_k && heap_k > 0) {
+            size_t rem = (total_mem_bytes > cap_no_heap * BYTES_PER_ENTRY)
+                             ? (total_mem_bytes - cap_no_heap * BYTES_PER_ENTRY)
+                             : 0;
+            uint32_t b = static_cast<uint32_t>(std::max<size_t>(1, rem / (static_cast<size_t>(t) * sizeof(int32_t))));
+            return {cap_no_heap, 0, b};
+        }
+
+        size_t heap_bytes = static_cast<size_t>(heap_k) * IndexedMinHeap::BYTES_PER_ENTRY;
+        size_t max_with_heap = (total_mem_bytes > heap_bytes + min_table)
+                                   ? (total_mem_bytes - heap_bytes - min_table)
+                                   : 0;
+        size_t cap = std::min(desired_bytes, max_with_heap) / BYTES_PER_ENTRY;
+        size_t rem = (total_mem_bytes > cap * BYTES_PER_ENTRY + heap_bytes)
+                         ? (total_mem_bytes - cap * BYTES_PER_ENTRY - heap_bytes)
+                         : 0;
+        uint32_t b = static_cast<uint32_t>(std::max<size_t>(1, rem / (static_cast<size_t>(t) * sizeof(int32_t))));
+        return {cap, heap_k, b};
+    }
 
     FilteredHotCacheCountSketch(uint32_t t,
                                 size_t total_mem_bytes,
@@ -36,18 +69,10 @@ public:
                                 uint32_t heap_k,
                                 uint64_t seed,
                                 bool unbiased_sum_query = true)
-        : unbiased_sum_query_(unbiased_sum_query),
-          cache_cap_(compute_cache_cap(total_mem_bytes, cache_ratio)),
-          used_cache_bytes_(cache_cap_ * BYTES_PER_ENTRY),
-          sketch_(t,
-                  compute_sketch_b(t, total_mem_bytes, used_cache_bytes_),
-                  heap_k,
-                  seed) {
-        if (cache_cap_ > 0) {
-            heap_.reserve(cache_cap_);
-            pos_.reserve(cache_cap_ * 2);
-        }
-    }
+        : FilteredHotCacheCountSketch(t,
+                                      compute_layout(t, total_mem_bytes, cache_ratio, heap_k),
+                                      seed,
+                                      unbiased_sum_query) {}
 
     inline void update(uint64_t key, int32_t delta = 1) {
         if (cache_cap_ == 0) {
@@ -55,9 +80,9 @@ public:
             return;
         }
 
-        auto it = pos_.find(key);
-        if (it != pos_.end()) {
-            size_t idx = it->second;
+        int32_t raw_idx = pos_.find_value(key, heap_.data());
+        if (raw_idx >= 0) {
+            size_t idx = static_cast<size_t>(raw_idx);
             heap_[idx].cache_cnt += delta;
             heap_[idx].total_est += delta;
             if (delta >= 0) {
@@ -71,7 +96,7 @@ public:
         if (heap_.size() < cache_cap_) {
             size_t idx = heap_.size();
             heap_.push_back({key, delta, delta});
-            pos_[key] = idx;
+            pos_.insert(key, static_cast<int32_t>(idx));
             sift_up(idx);
             return;
         }
@@ -83,14 +108,14 @@ public:
         if (est > static_cast<int64_t>(heap_[0].total_est)) {
             ++evictions_;
             Entry victim = heap_[0];
-            pos_.erase(victim.key);
+            pos_.erase(victim.key, heap_.data());
             if (victim.cache_cnt > 0) {
                 sketch_.add_only(victim.key, victim.cache_cnt);
                 sketch_.update_heap_with_estimate(victim.key);
             }
             // cache_cnt = 0 prevents double-counting since key's prior counts are in sketch_
             heap_[0] = {key, 0, static_cast<int32_t>(est)};
-            pos_[key] = 0;
+            pos_.insert(key, 0);
             sift_down(0);
         } else if (sketch_.heap().capacity() > 0) {
             if (sketch_.heap().size() < sketch_.heap().capacity() ||
@@ -104,9 +129,9 @@ public:
         if (cache_cap_ == 0) {
             return sketch_.estimate(key);
         }
-        auto it = pos_.find(key);
-        if (it != pos_.end()) {
-            const Entry& e = heap_[it->second];
+        int32_t raw_idx = pos_.find_value(key, heap_.data());
+        if (raw_idx >= 0) {
+            const Entry& e = heap_[raw_idx];
             if (unbiased_sum_query_) {
                 return static_cast<int64_t>(e.cache_cnt) + sketch_.estimate(key);
             }
@@ -144,7 +169,7 @@ public:
     }
 
     size_t memory_bytes() const {
-        return used_cache_bytes_ + sketch_.table_memory_bytes();
+        return used_cache_bytes_ + sketch_.memory_bytes();
     }
 
     size_t cache_cap() const { return cache_cap_; }
@@ -159,25 +184,29 @@ private:
     size_t used_cache_bytes_;
     CountSketch sketch_;
     std::vector<Entry> heap_;
-    std::unordered_map<uint64_t, size_t> pos_;
+    FlatIndex pos_;
     uint64_t evictions_ = 0;
 
-    static size_t compute_cache_cap(size_t total_mem_bytes, double cache_ratio) {
-        if (cache_ratio <= 0.0) return 0;
-        double budget = static_cast<double>(total_mem_bytes) * cache_ratio;
-        return static_cast<size_t>(std::floor(budget)) / BYTES_PER_ENTRY;
-    }
-
-    static uint32_t compute_sketch_b(uint32_t t, size_t total_mem_bytes, size_t used_cache_bytes) {
-        size_t rem = (total_mem_bytes > used_cache_bytes) ? (total_mem_bytes - used_cache_bytes) : 0;
-        size_t b = rem / (static_cast<size_t>(t) * sizeof(int32_t));
-        return static_cast<uint32_t>(std::max<size_t>(1, b));
+    FilteredHotCacheCountSketch(uint32_t t,
+                                Layout layout,
+                                uint64_t seed,
+                                bool unbiased_sum_query)
+        : unbiased_sum_query_(unbiased_sum_query),
+          cache_cap_(layout.cache_cap),
+          used_cache_bytes_(layout.cache_cap * BYTES_PER_ENTRY),
+          sketch_(t, layout.sketch_b, layout.backup_k, seed),
+          pos_(layout.cache_cap) {
+        if (cache_cap_ > 0) {
+            heap_.reserve(cache_cap_);
+        }
     }
 
     inline void swap_nodes(size_t i, size_t j) {
+        int32_t slot_i = pos_.find_slot(heap_[i].key, heap_.data());
+        int32_t slot_j = pos_.find_slot(heap_[j].key, heap_.data());
         std::swap(heap_[i], heap_[j]);
-        pos_[heap_[i].key] = i;
-        pos_[heap_[j].key] = j;
+        pos_.set_slot(slot_i, static_cast<int32_t>(j));
+        pos_.set_slot(slot_j, static_cast<int32_t>(i));
     }
 
     inline void sift_up(size_t idx) {
