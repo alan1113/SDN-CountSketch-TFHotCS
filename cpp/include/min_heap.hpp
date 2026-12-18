@@ -76,15 +76,25 @@ public:
         }
     }
 
-    /**
-     * @brief ICALP 2002 Section 3.2 (p. 697) rule for insertion on non-membership.
-     */
-    void add_paper_rule(uint64_t key, int64_t est_count) {
-        if (capacity_ == 0) return;
-        if (contains(key)) {
-            increment(key, 1);
-            return;
+    bool try_increment(uint64_t key, int64_t delta = 1) {
+        if (capacity_ == 0) return false;
+        int32_t raw_idx = pos_.find_value(key, heap_.data());
+        if (raw_idx < 0) return false;
+        size_t idx = static_cast<size_t>(raw_idx);
+        heap_[idx].count += delta;
+        if (delta >= 0) {
+            sift_down(idx);
+        } else {
+            sift_up(idx);
         }
+        return true;
+    }
+
+    /**
+     * @brief Insert a key known not to be in the heap (avoids redundant FlatIndex lookup).
+     */
+    void insert_missing(uint64_t key, int64_t est_count) {
+        if (capacity_ == 0) return;
         if (heap_.size() < capacity_) {
             size_t idx = heap_.size();
             heap_.push_back({key, est_count});
@@ -96,6 +106,17 @@ public:
             pos_.insert(key, 0);
             sift_down(0);
         }
+    }
+
+    /**
+     * @brief ICALP 2002 Section 3.2 (p. 697) rule for insertion on non-membership.
+     */
+    void add_paper_rule(uint64_t key, int64_t est_count) {
+        if (capacity_ == 0) return;
+        if (try_increment(key, 1)) {
+            return;
+        }
+        insert_missing(key, est_count);
     }
 
     std::vector<Entry> sorted_desc() const {

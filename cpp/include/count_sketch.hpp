@@ -40,25 +40,56 @@ public:
         }
     }
 
-    inline void update(uint64_t key) {
-        add_only(key, 1);
-        if (heap_.contains(key)) {
-            heap_.increment(key, 1);
-        } else if (heap_.capacity() > 0) {
-            int64_t est = estimate(key);
-            heap_.add_paper_rule(key, est);
+    inline int64_t add_and_est(uint64_t key, int32_t delta = 1) {
+        if (t_ <= 64) {
+            int64_t buf[64]{};
+            for (uint32_t i = 0; i < t_; ++i) {
+                uint32_t idx = hashes_[i].bucket(key, b_);
+                int32_t s = hashes_[i].sign(key);
+                size_t off = static_cast<size_t>(i) * b_ + idx;
+                int32_t new_val = table_[off] + s * delta;
+                table_[off] = new_val;
+                buf[i] = static_cast<int64_t>(new_val) * s;
+            }
+            return median_from_buf(buf, t_);
         }
+        std::vector<int64_t> buf(t_);
+        for (uint32_t i = 0; i < t_; ++i) {
+            uint32_t idx = hashes_[i].bucket(key, b_);
+            int32_t s = hashes_[i].sign(key);
+            size_t off = static_cast<size_t>(i) * b_ + idx;
+            int32_t new_val = table_[off] + s * delta;
+            table_[off] = new_val;
+            buf[i] = static_cast<int64_t>(new_val) * s;
+        }
+        return median_from_buf(buf.data(), t_);
+    }
+
+    inline void update(uint64_t key) {
+        if (heap_.capacity() == 0) {
+            add_only(key, 1);
+            return;
+        }
+        if (heap_.try_increment(key, 1)) {
+            add_only(key, 1);
+            return;
+        }
+        int64_t est = add_and_est(key, 1);
+        heap_.insert_missing(key, est);
     }
 
     inline void update_turnstile(uint64_t key, int32_t delta) {
-        add_only(key, delta);
-        if (heap_.capacity() > 0) {
-            int64_t abs_est = std::llabs(estimate(key));
-            if (heap_.contains(key) || heap_.size() < heap_.capacity() ||
-                abs_est > heap_.entries()[0].count) {
-                heap_.update_or_insert(key, abs_est);
-            }
+        if (heap_.capacity() == 0) {
+            add_only(key, delta);
+            return;
         }
+        int64_t abs_est = std::llabs(add_and_est(key, delta));
+        heap_.update_or_insert(key, abs_est);
+    }
+
+    inline void update_heap_with_known_est(uint64_t key, int64_t est) {
+        if (heap_.capacity() == 0) return;
+        heap_.update_or_insert(key, est);
     }
 
     void update_heap_with_estimate(uint64_t key) {

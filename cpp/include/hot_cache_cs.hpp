@@ -90,8 +90,12 @@ public:
         int32_t victim_count = slots_[victim_idx].count;
 
         index_.erase(victim_key, slots_.data());
-        sketch_.add_only(victim_key, victim_count);
-        sketch_.update_heap_with_estimate(victim_key);
+        if (sketch_.heap().capacity() > 0) {
+            int64_t vest = sketch_.add_and_est(victim_key, victim_count);
+            sketch_.update_heap_with_known_est(victim_key, vest);
+        } else {
+            sketch_.add_only(victim_key, victim_count);
+        }
 
         // Reuse victim slot at MRU front for incoming key
         slots_[victim_idx].key = key;

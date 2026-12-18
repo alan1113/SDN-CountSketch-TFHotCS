@@ -5,11 +5,13 @@
 #include "hot_cache_cs.hpp"
 #include "random_sampling.hpp"
 #include "tfhot_cs.hpp"
+#include "zipf_gen.hpp"
 
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <unordered_map>
 #include <vector>
 
 using namespace sketch;
@@ -272,9 +274,83 @@ void test_tfhot_memory_and_row_sq_sum() {
             int64_t v = tbl[static_cast<size_t>(r) * b + j];
             exact_sq += v * v;
         }
-        assert(sqs[r] == exact_sq);
+    assert(sqs[r] == exact_sq);
     }
     std::cout << "[PASS] test_tfhot_memory_and_row_sq_sum\n";
+}
+
+void test_four_universal_ams_f2_stability() {
+    // Consecutive integer keys 1..50000 with skewed weights across different b values
+    const uint32_t t = 5;
+    const size_t n_keys = 50000;
+    ExactCounter exact;
+    std::vector<uint64_t> stream;
+    stream.reserve(250000);
+    for (uint64_t k = 1; k <= n_keys; ++k) {
+        int reps = (k <= 100) ? 40 : ((k <= 1000) ? 10 : 4);
+        exact.add(k, reps);
+        for (int r = 0; r < reps; ++r) stream.push_back(k);
+    }
+    double exact_f2 = 0.0;
+    for (const auto& kv : exact.raw_map()) {
+        double c = static_cast<double>(kv.second);
+        exact_f2 += c * c;
+    }
+    for (uint32_t b : {1484U, 1485U, 1486U, 1487U}) {
+        size_t mem = static_cast<size_t>(t) * b * 4 + static_cast<size_t>(t) * 8 +
+                     64 * IndexedMinHeap::BYTES_PER_ENTRY;
+        TFHotCS tf(t, mem, 0.0, 64, 42, 1.0, 1.0, true);
+        assert(tf.cache_cap() == 0);
+        for (uint64_t k : stream) tf.update(k, 1);
+        double ratio = tf.estimate_residual_f2() / exact_f2;
+        assert(ratio > 0.80 && ratio < 1.25);
+    }
+    std::cout << "[PASS] test_four_universal_ams_f2_stability\n";
+}
+
+void test_add_and_est_equivalence() {
+    CountSketch cs1(5, 257, 16, 42);
+    CountSketch cs2(5, 257, 16, 42);
+    for (uint64_t i = 1; i <= 3000; ++i) {
+        uint64_t k = (i * 131ULL) % 200ULL + 1ULL;
+        int32_t d = (i % 5 == 0) ? -2 : 1;
+        cs1.add_only(k, d);
+        int64_t e1 = cs1.estimate(k);
+        int64_t e2 = cs2.add_and_est(k, d);
+        assert(e1 == e2);
+    }
+    for (uint64_t k = 1; k <= 200; ++k) {
+        assert(cs1.estimate(k) == cs2.estimate(k));
+    }
+    std::cout << "[PASS] test_add_and_est_equivalence\n";
+}
+
+void test_estimate_rho_no_winners_curse() {
+    ZipfGenerator gen(20000, 0.2, 42);
+    ExactCounter exact;
+    TFHotCS tf(5, 16384, 0.15, 64, 143, 1.0, 1.0, true);
+    for (size_t i = 0; i < 300000; ++i) {
+        uint64_t k = gen.next();
+        exact.add(k, 1);
+        tf.update(k, 1);
+    }
+    std::unordered_map<uint64_t, int64_t> cached_cnt;
+    for (const auto& e : tf.cache_entries()) {
+        cached_cnt[e.key] = static_cast<int64_t>(e.cache_cnt);
+    }
+    double f2_total = 0.0, f2_res = 0.0;
+    for (const auto& kv : exact.raw_map()) {
+        double nq = static_cast<double>(kv.second);
+        auto it = cached_cnt.find(kv.first);
+        double nq_res = (it != cached_cnt.end()) ? static_cast<double>(kv.second - it->second) : nq;
+        f2_total += nq * nq;
+        f2_res += nq_res * nq_res;
+    }
+    double true_rho = 1.0 - f2_res / f2_total;
+    double est_rho = tf.estimate_rho();
+    assert(est_rho < 0.15);
+    assert(std::abs(est_rho - true_rho) < 0.05);
+    std::cout << "[PASS] test_estimate_rho_no_winners_curse\n";
 }
 
 int main() {
@@ -287,6 +363,9 @@ int main() {
     test_tfhot_turnstile_conservation();
     test_tfhot_max_change_sparse_dense_and_flush();
     test_tfhot_memory_and_row_sq_sum();
-    std::cout << "All 9 unit tests passed!\n";
+    test_four_universal_ams_f2_stability();
+    test_add_and_est_equivalence();
+    test_estimate_rho_no_winners_curse();
+    std::cout << "All 12 unit tests passed!\n";
     return 0;
 }

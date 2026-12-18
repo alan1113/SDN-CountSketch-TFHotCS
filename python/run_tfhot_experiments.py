@@ -18,7 +18,7 @@ from typing import Any, Dict, List
 
 BENCH_BIN = "./build/bench"
 KS = [32, 64, 128]
-SEEDS = [42, 101, 202]
+SEEDS = [42, 101, 202, 303, 404]
 
 CSV_FIELDS = [
     "exp",
@@ -39,6 +39,7 @@ CSV_FIELDS = [
     "cache_cap",
     "evictions",
     "rho",
+    "true_rho",
     "mops",
     "all_mae",
     "all_rmse",
@@ -91,6 +92,7 @@ def flatten_rows(task: Dict[str, Any], data: Dict[str, Any]) -> List[Dict[str, A
             "cache_cap": res["cache_cap"],
             "evictions": res["evictions"],
             "rho": res["rho"],
+            "true_rho": res.get("true_rho", 0.0),
             "mops": res["mops"],
             "all_mae": res["all_mae"],
             "all_rmse": res["all_rmse"],

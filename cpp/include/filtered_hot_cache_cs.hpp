@@ -101,17 +101,20 @@ public:
             return;
         }
 
-        // Cache is full: cold item updates backend Count-Sketch first
-        sketch_.add_only(key, delta);
-        int64_t est = sketch_.estimate(key);
+        // Cache is full: cold item updates backend Count-Sketch in single pass
+        int64_t est = sketch_.add_and_est(key, delta);
 
         if (est > static_cast<int64_t>(heap_[0].total_est)) {
             ++evictions_;
             Entry victim = heap_[0];
             pos_.erase(victim.key, heap_.data());
             if (victim.cache_cnt > 0) {
-                sketch_.add_only(victim.key, victim.cache_cnt);
-                sketch_.update_heap_with_estimate(victim.key);
+                if (sketch_.heap().capacity() > 0) {
+                    int64_t vest = sketch_.add_and_est(victim.key, victim.cache_cnt);
+                    sketch_.update_heap_with_known_est(victim.key, vest);
+                } else {
+                    sketch_.add_only(victim.key, victim.cache_cnt);
+                }
             }
             // cache_cnt = 0 prevents double-counting since key's prior counts are in sketch_
             heap_[0] = {key, 0, static_cast<int32_t>(est)};
@@ -120,7 +123,7 @@ public:
         } else if (sketch_.heap().capacity() > 0) {
             if (sketch_.heap().size() < sketch_.heap().capacity() ||
                 est > sketch_.heap().entries()[0].count) {
-                sketch_.update_heap_with_estimate(key);
+                sketch_.update_heap_with_known_est(key, est);
             }
         }
     }

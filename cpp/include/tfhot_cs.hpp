@@ -193,12 +193,13 @@ public:
             int32_t victim_cnt = heap_[0].cache_cnt;
 
             pos_.erase(victim_key, heap_.data());
-            if (victim_cnt != 0) {
-                sketch_add_only(victim_key, victim_cnt);
-            }
             if (backup_heap_.capacity() > 0) {
-                int64_t vest = std::llabs(sketch_estimate(victim_key));
-                backup_heap_.update_or_insert(victim_key, vest);
+                int64_t vest = (victim_cnt != 0)
+                    ? sketch_add_and_est(victim_key, victim_cnt)
+                    : sketch_estimate(victim_key);
+                backup_heap_.update_or_insert(victim_key, std::llabs(vest));
+            } else if (victim_cnt != 0) {
+                sketch_add_only(victim_key, victim_cnt);
             }
 
             heap_[0] = {key, 0, clamp_i32(est_q)};
@@ -339,8 +340,8 @@ public:
     double estimate_cache_f2() const {
         double f2 = 0.0;
         for (const auto& e : heap_) {
-            double v = static_cast<double>(e.total_est);
-            f2 += v * v;
+            double c = static_cast<double>(e.cache_cnt);
+            f2 += c * c;
         }
         return f2;
     }
@@ -362,6 +363,7 @@ public:
     uint32_t sketch_b() const { return b_; }
     uint32_t sketch_t() const { return t_; }
     uint64_t evictions() const { return evictions_; }
+    const std::vector<Entry>& cache_entries() const { return heap_; }
     const std::vector<int64_t>& row_sq_sums() const { return row_sq_sum_; }
     const std::vector<int32_t>& table() const { return table_; }
 

@@ -16,7 +16,7 @@ This repository provides a C++20 + Python experimental framework that:
 ```text
 ├── cpp/
 │   ├── include/
-│   │   ├── hash.hpp                 # 2-universal Mersenne prime (2^61-1) hash family
+│   │   ├── hash.hpp                 # 4-universal cubic polynomial (2^61-1) hash family
 │   │   ├── flat_index.hpp           # Flat open-addressing index (8B/entry, backward-shift delete)
 │   │   ├── min_heap.hpp             # Flat-array O(log k) Indexed Min-Heap (24B/entry)
 │   │   ├── exact_counter.hpp        # Exact ground truth & F2 oracle
@@ -27,7 +27,7 @@ This repository provides a C++20 + Python experimental framework that:
 │   │   ├── tfhot_cs.hpp             # Flat 24B/entry Noise-Aware Turnstile Filtered Hot-Cache
 │   │   └── zipf_gen.hpp             # O(1) Vose Alias Method Zipfian generator
 │   ├── src/main.cpp                 # Unified benchmark CLI (build/bench)
-│   └── tests/test_sketches.cpp      # 9 unit tests (build/test_sketches)
+│   └── tests/test_sketches.cpp      # 12 unit tests (build/test_sketches)
 ├── python/
 │   ├── parse_mawi.py                # Streaming MAWI .pcap.gz downloader & parser
 │   ├── run_experiments.py           # Exp 1–4 benchmark runner
@@ -44,7 +44,7 @@ This repository provides a C++20 + Python experimental framework that:
 ## Quick Start
 
 ```bash
-# 1. Build C++20 engine and run all 9 unit tests
+# 1. Build C++20 engine and run all 12 unit tests
 make all && make test
 
 # 2. Set up Python environment

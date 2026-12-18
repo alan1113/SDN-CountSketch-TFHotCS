@@ -20,25 +20,29 @@ inline uint64_t mod_mersenne61(__uint128_t x) {
 }
 
 /**
- * @brief Pairwise-independent (2-universal) bucket and sign hash functions.
+ * @brief 4-universal (degree-3 polynomial mod 2^61 - 1) bucket and sign hash functions.
+ *        Satisfies the 4-wise independence requirement for Count-Sketch and AMS F2 variance bounds,
+ *        and eliminates arithmetic-progression correlations on consecutive integer keys.
  */
-struct PairwiseHash {
-    uint64_t a;
-    uint64_t c;
-    uint64_t sa;
-    uint64_t sc;
+struct FourUniversalHash {
+    uint64_t a3, a2, a1, a0;
+    uint64_t s3, s2, s1, s0;
 
-    explicit PairwiseHash(uint64_t seed) {
+    explicit FourUniversalHash(uint64_t seed) {
         std::mt19937_64 rng(seed);
-        std::uniform_int_distribution<uint64_t> dist_a(1, MERSENNE_P - 1);
-        std::uniform_int_distribution<uint64_t> dist_c(0, MERSENNE_P - 1);
-        a = dist_a(rng);
-        c = dist_c(rng);
-        sa = dist_a(rng);
-        sc = dist_c(rng);
+        std::uniform_int_distribution<uint64_t> dist_nz(1, MERSENNE_P - 1);
+        std::uniform_int_distribution<uint64_t> dist_any(0, MERSENNE_P - 1);
+        a3 = dist_nz(rng);
+        a2 = dist_any(rng);
+        a1 = dist_any(rng);
+        a0 = dist_any(rng);
+        s3 = dist_nz(rng);
+        s2 = dist_any(rng);
+        s1 = dist_any(rng);
+        s0 = dist_any(rng);
     }
 
-    inline uint64_t fold_key(uint64_t key) const {
+    static inline uint64_t fold_key(uint64_t key) {
         uint64_t k = (key & MERSENNE_P) + (key >> 61);
         if (k >= MERSENNE_P) {
             k -= MERSENNE_P;
@@ -46,17 +50,25 @@ struct PairwiseHash {
         return k;
     }
 
+    static inline uint64_t eval_poly4(uint64_t c3, uint64_t c2, uint64_t c1, uint64_t c0, uint64_t k) {
+        uint64_t acc = mod_mersenne61(static_cast<__uint128_t>(c3) * k + c2);
+        acc = mod_mersenne61(static_cast<__uint128_t>(acc) * k + c1);
+        return mod_mersenne61(static_cast<__uint128_t>(acc) * k + c0);
+    }
+
     inline uint32_t bucket(uint64_t key, uint32_t b) const {
         uint64_t k = fold_key(key);
-        uint64_t h = mod_mersenne61(static_cast<__uint128_t>(a) * k + c);
+        uint64_t h = eval_poly4(a3, a2, a1, a0, k);
         return static_cast<uint32_t>(h % b);
     }
 
     inline int32_t sign(uint64_t key) const {
         uint64_t k = fold_key(key);
-        uint64_t s = mod_mersenne61(static_cast<__uint128_t>(sa) * k + sc);
+        uint64_t s = eval_poly4(s3, s2, s1, s0, k);
         return (s & 1ULL) ? 1 : -1;
     }
 };
+
+using PairwiseHash = FourUniversalHash;
 
 } // namespace sketch

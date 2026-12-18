@@ -17,6 +17,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -121,6 +122,7 @@ struct AlgResult {
     size_t cache_cap = 0;
     uint64_t evictions = 0;
     double rho = 0.0;
+    double true_rho = 0.0;
     double mops = 0.0;
     double all_mae = 0.0;
     double all_rmse = 0.0;
@@ -218,6 +220,25 @@ void evaluate_errors_and_ks(const Estimator& alg,
     }
 }
 
+double compute_true_rho(const std::vector<TFHotCS::Entry>& entries,
+                        const std::vector<ExactCounter::Entry>& exact_sorted) {
+    std::unordered_map<uint64_t, int64_t> cached_cnt;
+    cached_cnt.reserve(entries.size() * 2 + 1);
+    for (const auto& e : entries) {
+        cached_cnt[e.key] = static_cast<int64_t>(e.cache_cnt);
+    }
+    double f2_total = 0.0;
+    double f2_res_true = 0.0;
+    for (const auto& entry : exact_sorted) {
+        double nq = static_cast<double>(entry.count);
+        auto it = cached_cnt.find(entry.key);
+        double nq_res = (it != cached_cnt.end()) ? static_cast<double>(entry.count - it->second) : nq;
+        f2_total += nq * nq;
+        f2_res_true += nq_res * nq_res;
+    }
+    return (f2_total > 0.0) ? (1.0 - f2_res_true / f2_total) : 0.0;
+}
+
 template <typename SketchType>
 AlgResult run_and_evaluate(SketchType& alg,
                            const std::vector<uint64_t>& stream,
@@ -254,6 +275,7 @@ void print_alg_json(const std::string& name, const AlgResult& r, bool trailing_c
               << "\"cache_cap\": " << r.cache_cap << ", "
               << "\"evictions\": " << r.evictions << ", "
               << "\"rho\": " << std::fixed << std::setprecision(6) << r.rho << ", "
+              << "\"true_rho\": " << r.true_rho << ", "
               << "\"mops\": " << std::setprecision(4) << r.mops << ", "
               << "\"all_mae\": " << std::setprecision(6) << r.all_mae << ", "
               << "\"all_rmse\": " << r.all_rmse << ", "
@@ -412,6 +434,7 @@ int run_turnstile_mode(const Config& cfg) {
         r.cache_cap = tf.cache_cap();
         r.evictions = tf.evictions();
         r.rho = tf.estimate_rho();
+        r.true_rho = compute_true_rho(tf.cache_entries(), exact_sorted);
         r.mops = (elapsed > 0.0) ? (static_cast<double>(stream.size()) / elapsed / 1e6) : 0.0;
 
         struct TFWrapper {
@@ -713,6 +736,7 @@ int main(int argc, char** argv) {
         r.cache_cap = tf.cache_cap();
         r.evictions = tf.evictions();
         r.rho = tf.estimate_rho();
+        r.true_rho = compute_true_rho(tf.cache_entries(), exact_sorted);
         r.mops = (elapsed > 0.0) ? (static_cast<double>(stream.size()) / elapsed / 1e6) : 0.0;
         evaluate_errors_and_ks(tf, exact_sorted, cfg.ks, false, r);
         results.push_back({"tfhot_cs", r});

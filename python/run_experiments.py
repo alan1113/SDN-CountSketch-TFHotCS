@@ -15,7 +15,7 @@ from typing import Any, Dict, List
 
 BENCH_BIN = "./build/bench"
 KS = [32, 64, 128]
-SEEDS = [42, 101, 202]
+SEEDS = [42, 101, 202, 303, 404]
 
 CSV_FIELDS = [
     "exp",
