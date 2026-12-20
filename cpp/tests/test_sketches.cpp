@@ -408,8 +408,59 @@ void test_sdn_controller_flow_table() {
     const FlowTuple* looked = ft.lookup(0xCAFEBABEULL);
     assert(looked != nullptr);
     assert(looked->openflow_match() == "ip,nw_proto=6,nw_src=192.0.2.10,nw_dst=198.51.100.20,tp_src=443,tp_dst=54321");
+
+    FlowTuple t6;
+    t6.ip_version = 6;
+    t6.proto = 58; // ICMPv6 (no tp_src/tp_dst)
+    t6.src_ip[0] = 0x20; t6.src_ip[1] = 0x01; t6.src_ip[15] = 0x01;
+    t6.dst_ip[0] = 0x20; t6.dst_ip[1] = 0x01; t6.dst_ip[15] = 0x02;
+    ft.observe(0xBEEFULL, t6);
+    const FlowTuple* looked6 = ft.lookup(0xBEEFULL);
+    assert(looked6 != nullptr);
+    assert(looked6->openflow_match() ==
+           "ipv6,nw_proto=58,ipv6_src=2001:0000:0000:0000:0000:0000:0000:0001,"
+           "ipv6_dst=2001:0000:0000:0000:0000:0000:0000:0002");
+
     assert(ft.lookup(0xDEADULL) == nullptr);
     std::cout << "[PASS] test_sdn_controller_flow_table\n";
+}
+
+void test_tfhot64_multi_switch_merge_and_seed_guard() {
+    const size_t mem = 32768;
+    TFHotCS64 sw1(5, mem, 0.15, 32, 101, 1.0, 1.0, true);
+    TFHotCS64 sw2(5, mem, 0.15, 32, 101, 1.0, 1.0, true);
+    assert(sw1.memory_bytes() <= mem);
+    assert(sw2.memory_bytes() <= mem);
+
+    // Split a >3.5 GB elephant flow across two switches
+    const int64_t half_pkts = 1200000;
+    for (int64_t i = 0; i < half_pkts; ++i) {
+        sw1.update(777, 1500);
+        sw2.update(777, 1500);
+    }
+    sw1.update(888, 64000);
+    sw2.update(888, 36000);
+    for (uint64_t k = 2000; k < 2500; ++k) {
+        sw1.update(k, 100);
+        sw2.update(k + 500, 100);
+    }
+
+    auto merged = TFHotCS64::merge_sparse_dense({&sw1, &sw2});
+    assert(std::llabs(merged.estimate(777) - 3600000000LL) <= 50000);
+    assert(std::llabs(merged.estimate(888) - 100000LL) <= 50000);
+    auto top2 = merged.top_k_abs(2);
+    assert(top2.size() == 2 && top2[0].key == 777 && top2[1].key == 888);
+
+    // Different seed must throw std::invalid_argument
+    TFHotCS64 sw_bad_seed(5, mem, 0.15, 32, 999, 1.0, 1.0, true);
+    bool threw = false;
+    try {
+        (void)TFHotCS64::merge_sparse_dense({&sw1, &sw_bad_seed});
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    assert(threw);
+    std::cout << "[PASS] test_tfhot64_multi_switch_merge_and_seed_guard\n";
 }
 
 int main() {
@@ -428,6 +479,7 @@ int main() {
     test_tfhot64_byte_count_no_overflow();
     test_tfhot_multi_switch_merge_sparse_dense();
     test_sdn_controller_flow_table();
-    std::cout << "All 15 unit tests passed!\n";
+    test_tfhot64_multi_switch_merge_and_seed_guard();
+    std::cout << "All 16 unit tests passed!\n";
     return 0;
 }

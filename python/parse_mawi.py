@@ -140,7 +140,7 @@ def parse_pcap_header(magic_bytes: bytes, rest20: bytes) -> Tuple[str, int, bool
     return endian, network, is_ns
 
 
-def _parse_ipv6_transport(pkt: bytes, offset: int) -> Tuple[int, int, int, int, int]:
+def _parse_ipv6_transport(pkt: bytes, offset: int) -> Tuple[int, int, int, int]:
     """Walk IPv6 extension headers starting at offset+40.
 
     Returns (upper_proto, l4_offset, flags, is_first_frag).
@@ -166,10 +166,12 @@ def _parse_ipv6_transport(pkt: bytes, offset: int) -> Tuple[int, int, int, int, 
             hdr_next = pkt[cur]
             frag_field = struct.unpack("!H", pkt[cur + 2 : cur + 4])[0]
             frag_offset = (frag_field >> 3) & 0x1FFF
-            if frag_offset != 0:
-                is_first_frag = False
             next_hdr = hdr_next
             cur += 8
+            if frag_offset != 0:
+                is_first_frag = False
+                # Non-first IPv6 fragments carry raw payload bytes after the Fragment Header
+                break
         elif next_hdr == _IPV6_AH_HDR:
             if len(pkt) < cur + 8:
                 break
@@ -314,14 +316,14 @@ def fit_zipf_z(counts: Counter, max_rank: int = 5000) -> float:
     return float(-(num / den))
 
 
-def compute_stats(counts: Counter, total: int) -> Dict[str, float]:
+def compute_stats(counts: Counter, total: int, total_key: str = "total_packets") -> Dict[str, float]:
     sorted_vals = sorted(counts.values(), reverse=True)
     top10_sum = sum(sorted_vals[:10])
     top64_sum = sum(sorted_vals[:64])
     f2_total = sum(float(v) * float(v) for v in sorted_vals)
     f2_res64 = sum(float(v) * float(v) for v in sorted_vals[64:])
     return {
-        "total_packets": total,
+        total_key: total,
         "distinct_flows": len(counts),
         "top1_count": sorted_vals[0] if sorted_vals else 0,
         "top10_share": top10_sum / total if total else 0.0,
@@ -469,9 +471,9 @@ def main() -> None:
         "duration_sec": duration_sec,
         "ipv4_non_first_frags": ipv4_non_first_frags,
         "ipv6_non_first_frags": ipv6_non_first_frags,
-        "5tuple": compute_stats(cnt_5tuple, total_ip),
-        "5tuple_bytes": compute_stats(cnt_5tuple_bytes, total_bytes),
-        "src_ip": compute_stats(cnt_srcip, total_ip),
+        "5tuple": compute_stats(cnt_5tuple, total_ip, "total_packets"),
+        "5tuple_bytes": compute_stats(cnt_5tuple_bytes, total_bytes, "total_bytes"),
+        "src_ip": compute_stats(cnt_srcip, total_ip, "total_packets"),
     }
     with open(args.stats_json, "w") as jf:
         json.dump(stats, jf, indent=2)

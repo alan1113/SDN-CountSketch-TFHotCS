@@ -15,6 +15,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <random>
 #include <sstream>
 #include <string>
@@ -648,37 +649,43 @@ int run_sdn_pipeline_mode(const Config& cfg) {
         flow_table.observe_record(rec);
     }
 
-    // Group records into time-window epochs based on real ts_us
-    std::vector<std::vector<size_t>> epochs;
+    // Group records into non-empty time-window epochs based on real ts_us
+    std::map<size_t, std::vector<size_t>> epoch_map;
     uint64_t base_ts = records[0].ts_us;
     for (size_t i = 0; i < records.size(); ++i) {
         uint64_t dt = (records[i].ts_us >= base_ts) ? (records[i].ts_us - base_ts) : 0;
         size_t ep = static_cast<size_t>(dt / epoch_us);
-        if (ep >= epochs.size()) {
-            epochs.resize(ep + 1);
-        }
-        epochs[ep].push_back(i);
+        epoch_map[ep].push_back(i);
     }
 
-    // Global multi-switch telemetry on the first epoch (or all records) + consecutive epoch Max-Change
+    std::vector<std::vector<size_t>> epochs;
+    epochs.reserve(epoch_map.size());
+    for (auto& kv : epoch_map) {
+        epochs.push_back(std::move(kv.second));
+    }
+
+    // Pre-allocate epoch sketches and exact ground truth outside the timed sketch update loop
     std::vector<TFHotCS64> epoch_sketches;
     std::vector<ExactCounter> epoch_exact;
     epoch_sketches.reserve(epochs.size());
-    epoch_exact.reserve(epochs.size());
-
-    auto t0 = std::chrono::steady_clock::now();
+    epoch_exact.resize(epochs.size());
     for (size_t ep = 0; ep < epochs.size(); ++ep) {
-        TFHotCS64 global_tf(cfg.t, cfg.mem_bytes, cfg.cache_ratio, heap_k, cfg.seed + 101,
-                            cfg.alpha_mult, cfg.c_noise, cfg.unbiased);
-        ExactCounter ex;
+        epoch_sketches.emplace_back(cfg.t, cfg.mem_bytes, cfg.cache_ratio, heap_k, cfg.seed + 101,
+                                    cfg.alpha_mult, cfg.c_noise, cfg.unbiased);
         for (size_t idx : epochs[ep]) {
             const auto& rec = records[idx];
             int64_t delta = use_bytes ? static_cast<int64_t>(rec.byte_len) : 1;
-            global_tf.update(rec.key, delta);
-            ex.add(rec.key, delta);
+            epoch_exact[ep].add(rec.key, delta);
         }
-        epoch_sketches.push_back(std::move(global_tf));
-        epoch_exact.push_back(std::move(ex));
+    }
+
+    auto t0 = std::chrono::steady_clock::now();
+    for (size_t ep = 0; ep < epochs.size(); ++ep) {
+        for (size_t idx : epochs[ep]) {
+            const auto& rec = records[idx];
+            int64_t delta = use_bytes ? static_cast<int64_t>(rec.byte_len) : 1;
+            epoch_sketches[ep].update(rec.key, delta);
+        }
     }
     auto t1 = std::chrono::steady_clock::now();
     double elapsed = std::chrono::duration<double>(t1 - t0).count();

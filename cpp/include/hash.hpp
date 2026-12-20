@@ -28,6 +28,8 @@ struct FourUniversalHash {
     uint64_t a3, a2, a1, a0;
     uint64_t s3, s2, s1, s0;
 
+    bool operator==(const FourUniversalHash& other) const = default;
+
     explicit FourUniversalHash(uint64_t seed) {
         std::mt19937_64 rng(seed);
         std::uniform_int_distribution<uint64_t> dist_nz(1, MERSENNE_P - 1);

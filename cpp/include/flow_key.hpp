@@ -41,12 +41,16 @@ struct FlowTuple {
     std::string dst_ip_str() const { return format_ip(ip_version, dst_ip); }
 
     std::string openflow_match() const {
-        return "ip" + std::string(ip_version == 6 ? "v6" : "") +
-               ",nw_proto=" + std::to_string(proto) +
-               ",nw_src=" + src_ip_str() +
-               ",nw_dst=" + dst_ip_str() +
-               ",tp_src=" + std::to_string(sport) +
-               ",tp_dst=" + std::to_string(dport);
+        std::string match =
+            (ip_version == 6 ? "ipv6" : "ip") +
+            std::string(",nw_proto=") + std::to_string(proto) +
+            (ip_version == 6 ? ",ipv6_src=" : ",nw_src=") + src_ip_str() +
+            (ip_version == 6 ? ",ipv6_dst=" : ",nw_dst=") + dst_ip_str();
+        if (proto == 6 || proto == 17 || proto == 132) {
+            match += ",tp_src=" + std::to_string(sport) +
+                     ",tp_dst=" + std::to_string(dport);
+        }
+        return match;
     }
 };
 
@@ -85,6 +89,9 @@ inline std::vector<SDNPacketRecord> load_sdn_record_stream(const std::string& pa
         throw std::runtime_error("Cannot open SDN record stream: " + path);
     }
     std::streamsize sz = ifs.tellg();
+    if (sz < 0) {
+        throw std::runtime_error("Failed to determine size of SDN record stream: " + path);
+    }
     ifs.seekg(0, std::ios::beg);
     size_t total = static_cast<size_t>(sz) / sizeof(SDNPacketRecord);
     if (max_n > 0 && max_n < total) {

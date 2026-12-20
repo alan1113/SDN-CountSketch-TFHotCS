@@ -13,6 +13,7 @@ build/test_sketches: cpp/tests/test_sketches.cpp cpp/include/*.hpp
 
 test: build/test_sketches
 	./build/test_sketches
+	python3 -m unittest python/test_parse_mawi.py
 
 clean:
 	rm -rf build

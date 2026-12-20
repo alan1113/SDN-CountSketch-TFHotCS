@@ -300,6 +300,9 @@ public:
         if (t_ != other.t_ || b_ != other.b_) {
             throw std::invalid_argument("Cannot subtract TFHotCS of different shapes");
         }
+        if (hashes_ != other.hashes_) {
+            throw std::invalid_argument("Cannot subtract TFHotCS with different hash seeds");
+        }
         for (size_t i = 0; i < table_.size(); ++i) {
             table_[i] -= other.table_[i];
         }
@@ -437,6 +440,9 @@ private:
         for (const TFHotCSBase* p : parts) {
             if (!p || p->t_ != ref->t_ || p->b_ != ref->b_) {
                 throw std::invalid_argument("Cannot combine TFHotCS of different shapes");
+            }
+            if (p->hashes_ != ref->hashes_) {
+                throw std::invalid_argument("Cannot combine TFHotCS with different hash seeds");
             }
             est_cands += p->heap_.size() + p->backup_heap_.size();
         }
