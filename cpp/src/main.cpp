@@ -30,6 +30,7 @@ namespace {
 struct Config {
     std::string mode = "zipf";
     size_t n = 1000000;
+    bool n_explicit = false;
     size_t m = 100000;
     double z = 1.0;
     std::string input_path;
@@ -45,6 +46,7 @@ struct Config {
     std::string metric = "packets"; // "packets" or "bytes"
     double epoch_sec = 0.0;         // >0: time-window epoch in sdn_pipeline
     uint32_t num_switches = 1;      // >1: multi-switch merge_sparse_dense in sdn_pipeline
+    std::string switch_mode = "ecmp"; // "ecmp" (key % num_sw) or "spray" (pkt_idx % num_sw)
 };
 
 std::vector<size_t> parse_ks(const std::string& s) {
@@ -72,7 +74,7 @@ Config parse_args(int argc, char** argv) {
             return argv[++i];
         };
         if (arg == "--mode") cfg.mode = next_val(arg);
-        else if (arg == "--n") cfg.n = std::stoull(next_val(arg));
+        else if (arg == "--n") { cfg.n = std::stoull(next_val(arg)); cfg.n_explicit = true; }
         else if (arg == "--m") cfg.m = std::stoull(next_val(arg));
         else if (arg == "--z") cfg.z = std::stod(next_val(arg));
         else if (arg == "--input") cfg.input_path = next_val(arg);
@@ -88,6 +90,7 @@ Config parse_args(int argc, char** argv) {
         else if (arg == "--metric") cfg.metric = next_val(arg);
         else if (arg == "--epoch_sec") cfg.epoch_sec = std::stod(next_val(arg));
         else if (arg == "--num_switches") cfg.num_switches = static_cast<uint32_t>(std::stoul(next_val(arg)));
+        else if (arg == "--switch_mode") cfg.switch_mode = next_val(arg);
         else {
             std::cerr << "Unknown argument: " << arg << "\n";
             std::exit(1);
@@ -631,13 +634,19 @@ int run_sdn_pipeline_mode(const Config& cfg) {
         std::cerr << "--input is required for --mode sdn_pipeline (64B SDNPacketRecord stream)\n";
         return 1;
     }
-    auto records = load_sdn_record_stream(cfg.input_path, cfg.n > 0 ? cfg.n : 0);
+    const size_t max_n = cfg.n_explicit ? cfg.n : 0;
+    auto records = load_sdn_record_stream(cfg.input_path, max_n);
     if (records.empty()) {
         std::cerr << "Empty SDN record stream\n";
         return 1;
     }
 
     const bool use_bytes = (cfg.metric == "bytes");
+    if (cfg.switch_mode != "ecmp" && cfg.switch_mode != "spray") {
+        std::cerr << "Invalid --switch_mode: " << cfg.switch_mode << " (expected 'ecmp' or 'spray')\n";
+        return 1;
+    }
+    const bool use_spray = (cfg.switch_mode == "spray");
     const uint64_t epoch_us = static_cast<uint64_t>(
         std::max(0.001, (cfg.epoch_sec > 0.0 ? cfg.epoch_sec : 5.0)) * 1e6);
     const uint32_t num_sw = std::max<uint32_t>(1, cfg.num_switches);
@@ -699,9 +708,12 @@ int run_sdn_pipeline_mode(const Config& cfg) {
                               cfg.alpha_mult, cfg.c_noise, cfg.unbiased);
     }
     ExactCounter total_exact;
-    for (const auto& rec : records) {
+    for (size_t i = 0; i < records.size(); ++i) {
+        const auto& rec = records[i];
         int64_t delta = use_bytes ? static_cast<int64_t>(rec.byte_len) : 1;
-        uint32_t sw_id = static_cast<uint32_t>(rec.key % num_sw);
+        uint32_t sw_id = use_spray
+                             ? static_cast<uint32_t>(i % num_sw)
+                             : static_cast<uint32_t>(rec.key % num_sw);
         switches[sw_id].update(rec.key, delta);
         total_exact.add(rec.key, delta);
     }
@@ -763,6 +775,7 @@ int run_sdn_pipeline_mode(const Config& cfg) {
     std::cout << "  \"distinct_flows\": " << flow_table.size() << ",\n";
     std::cout << "  \"epochs\": " << epochs.size() << ",\n";
     std::cout << "  \"num_switches\": " << num_sw << ",\n";
+    std::cout << "  \"switch_mode\": \"" << (use_spray ? "spray" : "ecmp") << "\",\n";
     std::cout << "  \"mops\": " << mops << ",\n";
     std::cout << "  \"epoch_0_to_1_recall64\": " << epoch_diff_recall64 << ",\n";
     std::cout << "  \"merged_hh_recall\": {\n";
