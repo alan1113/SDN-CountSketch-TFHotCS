@@ -1,6 +1,7 @@
 #include "count_sketch.hpp"
 #include "exact_counter.hpp"
 #include "filtered_hot_cache_cs.hpp"
+#include "flow_key.hpp"
 #include "hot_cache_cs.hpp"
 #include "random_sampling.hpp"
 #include "tfhot_cs.hpp"
@@ -40,6 +41,9 @@ struct Config {
     std::vector<size_t> ks = {32, 64, 128};
     uint64_t seed = 42;
     bool unbiased = true;
+    std::string metric = "packets"; // "packets" or "bytes"
+    double epoch_sec = 0.0;         // >0: time-window epoch in sdn_pipeline
+    uint32_t num_switches = 1;      // >1: multi-switch merge_sparse_dense in sdn_pipeline
 };
 
 std::vector<size_t> parse_ks(const std::string& s) {
@@ -80,6 +84,9 @@ Config parse_args(int argc, char** argv) {
         else if (arg == "--k") cfg.ks = parse_ks(next_val(arg));
         else if (arg == "--seed") cfg.seed = std::stoull(next_val(arg));
         else if (arg == "--unbiased") cfg.unbiased = (std::stoi(next_val(arg)) != 0);
+        else if (arg == "--metric") cfg.metric = next_val(arg);
+        else if (arg == "--epoch_sec") cfg.epoch_sec = std::stod(next_val(arg));
+        else if (arg == "--num_switches") cfg.num_switches = static_cast<uint32_t>(std::stoul(next_val(arg)));
         else {
             std::cerr << "Unknown argument: " << arg << "\n";
             std::exit(1);
@@ -618,6 +625,160 @@ int run_max_change_mode(const Config& cfg) {
     return 0;
 }
 
+int run_sdn_pipeline_mode(const Config& cfg) {
+    if (cfg.input_path.empty()) {
+        std::cerr << "--input is required for --mode sdn_pipeline (64B SDNPacketRecord stream)\n";
+        return 1;
+    }
+    auto records = load_sdn_record_stream(cfg.input_path, cfg.n > 0 ? cfg.n : 0);
+    if (records.empty()) {
+        std::cerr << "Empty SDN record stream\n";
+        return 1;
+    }
+
+    const bool use_bytes = (cfg.metric == "bytes");
+    const uint64_t epoch_us = static_cast<uint64_t>(
+        std::max(0.001, (cfg.epoch_sec > 0.0 ? cfg.epoch_sec : 5.0)) * 1e6);
+    const uint32_t num_sw = std::max<uint32_t>(1, cfg.num_switches);
+    const size_t max_k = *std::max_element(cfg.ks.begin(), cfg.ks.end());
+    const uint32_t heap_k = static_cast<uint32_t>(max_k);
+
+    ControllerFlowTable flow_table;
+    for (const auto& rec : records) {
+        flow_table.observe_record(rec);
+    }
+
+    // Group records into time-window epochs based on real ts_us
+    std::vector<std::vector<size_t>> epochs;
+    uint64_t base_ts = records[0].ts_us;
+    for (size_t i = 0; i < records.size(); ++i) {
+        uint64_t dt = (records[i].ts_us >= base_ts) ? (records[i].ts_us - base_ts) : 0;
+        size_t ep = static_cast<size_t>(dt / epoch_us);
+        if (ep >= epochs.size()) {
+            epochs.resize(ep + 1);
+        }
+        epochs[ep].push_back(i);
+    }
+
+    // Global multi-switch telemetry on the first epoch (or all records) + consecutive epoch Max-Change
+    std::vector<TFHotCS64> epoch_sketches;
+    std::vector<ExactCounter> epoch_exact;
+    epoch_sketches.reserve(epochs.size());
+    epoch_exact.reserve(epochs.size());
+
+    auto t0 = std::chrono::steady_clock::now();
+    for (size_t ep = 0; ep < epochs.size(); ++ep) {
+        TFHotCS64 global_tf(cfg.t, cfg.mem_bytes, cfg.cache_ratio, heap_k, cfg.seed + 101,
+                            cfg.alpha_mult, cfg.c_noise, cfg.unbiased);
+        ExactCounter ex;
+        for (size_t idx : epochs[ep]) {
+            const auto& rec = records[idx];
+            int64_t delta = use_bytes ? static_cast<int64_t>(rec.byte_len) : 1;
+            global_tf.update(rec.key, delta);
+            ex.add(rec.key, delta);
+        }
+        epoch_sketches.push_back(std::move(global_tf));
+        epoch_exact.push_back(std::move(ex));
+    }
+    auto t1 = std::chrono::steady_clock::now();
+    double elapsed = std::chrono::duration<double>(t1 - t0).count();
+    double mops = (elapsed > 0.0) ? (static_cast<double>(records.size()) / elapsed / 1e6) : 0.0;
+
+    // Multi-switch merge demonstration on full stream
+    std::vector<TFHotCS64> switches;
+    switches.reserve(num_sw);
+    for (uint32_t s = 0; s < num_sw; ++s) {
+        switches.emplace_back(cfg.t, cfg.mem_bytes, cfg.cache_ratio, heap_k, cfg.seed + 101,
+                              cfg.alpha_mult, cfg.c_noise, cfg.unbiased);
+    }
+    ExactCounter total_exact;
+    for (const auto& rec : records) {
+        int64_t delta = use_bytes ? static_cast<int64_t>(rec.byte_len) : 1;
+        uint32_t sw_id = static_cast<uint32_t>(rec.key % num_sw);
+        switches[sw_id].update(rec.key, delta);
+        total_exact.add(rec.key, delta);
+    }
+    std::vector<const TFHotCS64*> sw_ptrs;
+    sw_ptrs.reserve(num_sw);
+    for (const auto& sw : switches) sw_ptrs.push_back(&sw);
+    auto merged = TFHotCS64::merge_sparse_dense(sw_ptrs);
+
+    auto top_hh = merged.top_k_abs(std::min<size_t>(10, max_k));
+    auto exact_sorted = total_exact.sorted_desc();
+
+    // Evaluate Recall@k for merged multi-switch Heavy Hitters
+    std::vector<std::pair<size_t, double>> hh_recalls;
+    for (size_t k : cfg.ks) {
+        size_t eff_k = std::min(k, exact_sorted.size());
+        std::unordered_set<uint64_t> truth;
+        for (size_t i = 0; i < eff_k; ++i) truth.insert(exact_sorted[i].key);
+        auto est_top = merged.top_k_abs(eff_k);
+        size_t hits = 0;
+        for (const auto& e : est_top) {
+            if (truth.count(e.key)) ++hits;
+        }
+        hh_recalls.push_back({k, eff_k > 0 ? static_cast<double>(hits) / static_cast<double>(eff_k) : 1.0});
+    }
+
+    // Consecutive epoch Max-Change if >= 2 non-empty epochs
+    double epoch_diff_recall64 = -1.0;
+    if (epoch_sketches.size() >= 2) {
+        auto diff = TFHotCS64::diff_sparse_dense(epoch_sketches[1], epoch_sketches[0]);
+        std::unordered_set<uint64_t> all_k;
+        for (const auto& kv : epoch_exact[0].raw_map()) all_k.insert(kv.first);
+        for (const auto& kv : epoch_exact[1].raw_map()) all_k.insert(kv.first);
+        std::vector<ExactCounter::Entry> diff_sorted;
+        diff_sorted.reserve(all_k.size());
+        for (uint64_t k : all_k) {
+            diff_sorted.push_back({k, epoch_exact[1].count(k) - epoch_exact[0].count(k)});
+        }
+        std::sort(diff_sorted.begin(), diff_sorted.end(), [](const auto& a, const auto& b) {
+            int64_t va = std::llabs(a.count);
+            int64_t vb = std::llabs(b.count);
+            return (va != vb) ? (va > vb) : (a.key < b.key);
+        });
+        size_t eff_k = std::min<size_t>(64, diff_sorted.size());
+        std::unordered_set<uint64_t> truth;
+        for (size_t i = 0; i < eff_k; ++i) truth.insert(diff_sorted[i].key);
+        auto est_diff = diff.top_k_abs(eff_k);
+        size_t hits = 0;
+        for (const auto& e : est_diff) {
+            if (truth.count(e.key)) ++hits;
+        }
+        epoch_diff_recall64 = eff_k > 0 ? static_cast<double>(hits) / static_cast<double>(eff_k) : 1.0;
+    }
+
+    std::cout << std::fixed << std::setprecision(6);
+    std::cout << "{\n";
+    std::cout << "  \"mode\": \"sdn_pipeline\",\n";
+    std::cout << "  \"metric\": \"" << (use_bytes ? "bytes" : "packets") << "\",\n";
+    std::cout << "  \"records\": " << records.size() << ",\n";
+    std::cout << "  \"distinct_flows\": " << flow_table.size() << ",\n";
+    std::cout << "  \"epochs\": " << epochs.size() << ",\n";
+    std::cout << "  \"num_switches\": " << num_sw << ",\n";
+    std::cout << "  \"mops\": " << mops << ",\n";
+    std::cout << "  \"epoch_0_to_1_recall64\": " << epoch_diff_recall64 << ",\n";
+    std::cout << "  \"merged_hh_recall\": {\n";
+    for (size_t i = 0; i < hh_recalls.size(); ++i) {
+        std::cout << "    \"" << hh_recalls[i].first << "\": " << hh_recalls[i].second
+                  << (i + 1 < hh_recalls.size() ? "," : "") << "\n";
+    }
+    std::cout << "  },\n";
+    std::cout << "  \"top_openflow_rules\": [\n";
+    for (size_t i = 0; i < top_hh.size(); ++i) {
+        const FlowTuple* ft = flow_table.lookup(top_hh[i].key);
+        std::string match = ft ? ft->openflow_match() : "unknown";
+        std::cout << "    {\"rank\": " << (i + 1)
+                  << ", \"key\": " << top_hh[i].key
+                  << ", \"estimate\": " << top_hh[i].count
+                  << ", \"openflow_match\": \"" << match << "\"}"
+                  << (i + 1 < top_hh.size() ? "," : "") << "\n";
+    }
+    std::cout << "  ]\n";
+    std::cout << "}\n";
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -628,6 +789,9 @@ int main(int argc, char** argv) {
     }
     if (cfg.mode == "max_change") {
         return run_max_change_mode(cfg);
+    }
+    if (cfg.mode == "sdn_pipeline") {
+        return run_sdn_pipeline_mode(cfg);
     }
 
     std::vector<uint64_t> stream;

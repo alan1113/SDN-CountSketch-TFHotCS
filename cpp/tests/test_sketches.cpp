@@ -1,6 +1,7 @@
 #include "count_sketch.hpp"
 #include "exact_counter.hpp"
 #include "filtered_hot_cache_cs.hpp"
+#include "flow_key.hpp"
 #include "hash.hpp"
 #include "hot_cache_cs.hpp"
 #include "random_sampling.hpp"
@@ -353,6 +354,64 @@ void test_estimate_rho_no_winners_curse() {
     std::cout << "[PASS] test_estimate_rho_no_winners_curse\n";
 }
 
+void test_tfhot64_byte_count_no_overflow() {
+    TFHotCS64 tf(5, 65536, 0.15, 32, 777, 1.0, 1.0, true);
+    // Simulate elephant flow > 3.5 GB (exceeds int32_t max ~2.14 GB)
+    const uint64_t elephant_key = 9001;
+    const int64_t pkt_bytes = 1500;
+    const int64_t num_pkts = 2500000; // 3,750,000,000 bytes
+    for (int64_t i = 0; i < num_pkts; ++i) {
+        tf.update(elephant_key, pkt_bytes);
+    }
+    tf.update(9002, 64); // small ACK flow
+    assert(tf.estimate(elephant_key) == pkt_bytes * num_pkts);
+    assert(tf.estimate(9002) == 64);
+    std::cout << "[PASS] test_tfhot64_byte_count_no_overflow\n";
+}
+
+void test_tfhot_multi_switch_merge_sparse_dense() {
+    const size_t mem = 16384;
+    TFHotCS sw1(5, mem, 0.15, 32, 101, 1.0, 1.0, true);
+    TFHotCS sw2(5, mem, 0.15, 32, 101, 1.0, 1.0, true);
+    TFHotCS sw3(5, mem, 0.15, 32, 101, 1.0, 1.0, true);
+
+    for (int i = 0; i < 400; ++i) sw1.update(11, 1);
+    for (int i = 0; i < 300; ++i) sw2.update(11, 1);
+    for (int i = 0; i < 200; ++i) sw3.update(22, 1);
+    for (int i = 0; i < 150; ++i) sw1.update(22, 1);
+    for (uint64_t k = 1000; k < 1500; ++k) {
+        sw1.update(k, 1);
+        sw2.update(k + 500, 1);
+        sw3.update(k + 1000, 1);
+    }
+
+    auto merged = TFHotCS::merge_sparse_dense({&sw1, &sw2, &sw3});
+    assert(std::llabs(merged.estimate(11) - 700) <= 50);
+    assert(std::llabs(merged.estimate(22) - 350) <= 50);
+    auto top2 = merged.top_k_abs(2);
+    assert(top2.size() == 2);
+    assert(top2[0].key == 11);
+    assert(top2[1].key == 22);
+    std::cout << "[PASS] test_tfhot_multi_switch_merge_sparse_dense\n";
+}
+
+void test_sdn_controller_flow_table() {
+    ControllerFlowTable ft;
+    FlowTuple t;
+    t.ip_version = 4;
+    t.proto = 6;
+    t.sport = 443;
+    t.dport = 54321;
+    t.src_ip = {192, 0, 2, 10};
+    t.dst_ip = {198, 51, 100, 20};
+    ft.observe(0xCAFEBABEULL, t);
+    const FlowTuple* looked = ft.lookup(0xCAFEBABEULL);
+    assert(looked != nullptr);
+    assert(looked->openflow_match() == "ip,nw_proto=6,nw_src=192.0.2.10,nw_dst=198.51.100.20,tp_src=443,tp_dst=54321");
+    assert(ft.lookup(0xDEADULL) == nullptr);
+    std::cout << "[PASS] test_sdn_controller_flow_table\n";
+}
+
 int main() {
     test_hash_unbiased_and_uniform();
     test_count_sketch_exact_no_collision();
@@ -366,6 +425,9 @@ int main() {
     test_four_universal_ams_f2_stability();
     test_add_and_est_equivalence();
     test_estimate_rho_no_winners_curse();
-    std::cout << "All 12 unit tests passed!\n";
+    test_tfhot64_byte_count_no_overflow();
+    test_tfhot_multi_switch_merge_sparse_dense();
+    test_sdn_controller_flow_table();
+    std::cout << "All 15 unit tests passed!\n";
     return 0;
 }
