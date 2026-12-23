@@ -13,6 +13,9 @@ data/*.bin
 data/*.pcap
 data/*.pcap.gz
 
+# Reference paper PDFs (do not commit copyrighted papers)
+*.pdf
+
 # OS / editor artifacts
 .DS_Store
 *.swp
